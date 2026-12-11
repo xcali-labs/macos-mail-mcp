@@ -32,6 +32,16 @@ const (
 // reported to the model, never answered by falling back to the slow engine.
 var ErrBadSearch = errors.New("bad search")
 
+// copyWindows is how many index rows a search reads for each email it wants,
+// one try after the other. One email can sit in several mailboxes (Gmail
+// labels), and the copies are merged after reading. When copies use a whole
+// window up, the next, wider one is read. The XCOM Broker uses the same steps.
+var copyWindows = []int{4, 16, 64}
+
+// ErrTooManyCopies means even the widest window was used up by copies of the
+// same emails, so the page could not be listed without leaving emails out.
+var ErrTooManyCopies = errors.New("these mailboxes hold too many copies of the same emails to list them reliably. Search one account or one folder")
+
 var registerFoldOnce sync.Once
 
 func registerFold() {
@@ -43,8 +53,9 @@ func registerFold() {
 	})
 }
 
-// foldReplacer maps the accented letters of Slovak, French, Portuguese and
-// German to plain ones, so "faktura" finds "Faktúra".
+// foldReplacer maps the accented letters of Slovak, French, Portuguese,
+// German and other Latin-script languages to plain ones, so "faktura" finds
+// "Faktúra" and "kula" finds "Kūla".
 var foldReplacer = strings.NewReplacer(
 	"á", "a", "à", "a", "â", "a", "ä", "a", "ã", "a", "å", "a",
 	"č", "c", "ç", "c", "ď", "d",
@@ -55,6 +66,10 @@ var foldReplacer = strings.NewReplacer(
 	"ŕ", "r", "ř", "r", "š", "s", "ß", "ss", "ť", "t",
 	"ú", "u", "ù", "u", "û", "u", "ü", "u", "ů", "u",
 	"ý", "y", "ÿ", "y", "ž", "z", "œ", "oe", "æ", "ae",
+	// Macrons and the other Latin letters of names a mailbox meets (Kūla).
+	"ā", "a", "ă", "a", "ą", "a", "ć", "c", "ē", "e", "ę", "e", "ğ", "g",
+	"ī", "i", "ı", "i", "ł", "l", "ń", "n", "ō", "o", "ő", "o", "ś", "s",
+	"ş", "s", "ș", "s", "ț", "t", "ū", "u", "ű", "u", "ź", "z", "ż", "z",
 )
 
 func foldText(s string) string {
@@ -62,11 +77,21 @@ func foldText(s string) string {
 }
 
 // IndexEngine searches Mail's own Envelope Index database, read-only. It sees
-// every mailbox at once in milliseconds, but needs Full Disk Access.
+// every mailbox at once in milliseconds, but only a process that may read
+// that file can use it. The usual way to the index is XCOM Broker (broker.go).
 type IndexEngine struct {
 	path string
 	// accounts returns mailbox-URL host (the account id) -> account name.
 	accounts func(context.Context) (map[string]string, error)
+	// refresh, when set, is called once when a mailbox belongs to an account
+	// id the cached names do not know (an account added since).
+	refresh func(context.Context) (map[string]string, error)
+}
+
+// UseAccountRefresh sets how account names are fetched again when a cached
+// list misses an account.
+func (e *IndexEngine) UseAccountRefresh(refresh func(context.Context) (map[string]string, error)) {
+	e.refresh = refresh
 }
 
 // FindIndexPath returns the newest Envelope Index under home, or an error.
@@ -114,6 +139,8 @@ func (e *IndexEngine) open() (*sql.DB, error) {
 
 type indexSchema struct {
 	hasRead, hasDeleted, hasGlobalID, hasComment, hasSenderTable, hasPrefix bool
+	// Used by the CLI filters; each is checked, never assumed.
+	hasFlagged, hasConversation, hasSummary, hasAttachments, hasRecipients, hasRecipientType bool
 }
 
 func columnsOf(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {
@@ -154,14 +181,37 @@ func readSchema(ctx context.Context, db *sql.DB) (indexSchema, error) {
 	if err != nil {
 		return indexSchema{}, err
 	}
+	summaries, err := columnsOf(ctx, db, "summaries")
+	if err != nil {
+		return indexSchema{}, err
+	}
+	attachments, err := columnsOf(ctx, db, "attachments")
+	if err != nil {
+		return indexSchema{}, err
+	}
+	recipients, err := columnsOf(ctx, db, "recipients")
+	if err != nil {
+		return indexSchema{}, err
+	}
 	return indexSchema{
-		hasRead:        msgs["read"],
-		hasDeleted:     msgs["deleted"],
-		hasGlobalID:    msgs["global_message_id"],
-		hasComment:     addrs["comment"],
-		hasSenderTable: senders["sender"] && senders["address"],
-		hasPrefix:      msgs["subject_prefix"],
+		hasRead:          msgs["read"],
+		hasDeleted:       msgs["deleted"],
+		hasGlobalID:      msgs["global_message_id"],
+		hasComment:       addrs["comment"],
+		hasSenderTable:   senders["sender"] && senders["address"],
+		hasPrefix:        msgs["subject_prefix"],
+		hasFlagged:       msgs["flagged"],
+		hasConversation:  msgs["conversation_id"],
+		hasSummary:       msgs["summary"] && summaries["summary"],
+		hasAttachments:   attachments["message"] && attachments["name"],
+		hasRecipients:    recipients["message"] && recipients["address"],
+		hasRecipientType: recipients["message"] && recipients["address"] && recipients["type"],
 	}, nil
+}
+
+// errNoIndexFeature says which index table or column a filter needs.
+func errNoIndexFeature(what string) error {
+	return fmt.Errorf("%w: this Mac's mail index has no %s, so that filter cannot be used here", ErrBadSearch, what)
 }
 
 type indexMailbox struct {
@@ -182,19 +232,77 @@ func parseMailboxURL(raw string) (scheme, host, path string, ok bool) {
 }
 
 func loadMailboxes(ctx context.Context, db *sql.DB, accounts map[string]string) ([]indexMailbox, error) {
+	out, _, err := loadMailboxesCounting(ctx, db, accounts)
+	return out, err
+}
+
+// rawMailbox is one row of Mail's mailboxes table before names are worked out.
+// The XCOM Broker client gets the same two values from `mail.mailboxes`.
+type rawMailbox struct {
+	id  int64
+	url string
+}
+
+// mailboxesFor loads the mailboxes, asking for fresh account names once when
+// a mailbox belongs to an account the names do not cover.
+func (e *IndexEngine) mailboxesFor(ctx context.Context, db *sql.DB, accounts map[string]string) ([]indexMailbox, error) {
+	raw, err := loadRawMailboxes(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	return resolveWithRefresh(ctx, raw, accounts, e.refresh), nil
+}
+
+// resolveWithRefresh works out the mailboxes. When some belong to an account
+// the names do not know, it asks refresh once and uses the fresh names; if
+// that fails it keeps what the cached names give.
+func resolveWithRefresh(ctx context.Context, raw []rawMailbox, accounts map[string]string, refresh func(context.Context) (map[string]string, error)) []indexMailbox {
+	out, unknown := resolveMailboxes(raw, accounts)
+	if unknown == 0 || refresh == nil {
+		return out
+	}
+	fresh, err := refresh(ctx)
+	if err != nil {
+		return out
+	}
+	out, _ = resolveMailboxes(raw, fresh)
+	return out
+}
+
+func loadRawMailboxes(ctx context.Context, db *sql.DB) ([]rawMailbox, error) {
 	rows, err := db.QueryContext(ctx, "SELECT ROWID, url FROM mailboxes")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []indexMailbox
+	var raw []rawMailbox
 	for rows.Next() {
 		var id int64
-		var raw sql.NullString
-		if err := rows.Scan(&id, &raw); err != nil {
+		var u sql.NullString
+		if err := rows.Scan(&id, &u); err != nil {
 			return nil, err
 		}
-		scheme, host, path, ok := parseMailboxURL(raw.String)
+		raw = append(raw, rawMailbox{id: id, url: u.String})
+	}
+	return raw, rows.Err()
+}
+
+func loadMailboxesCounting(ctx context.Context, db *sql.DB, accounts map[string]string) ([]indexMailbox, int, error) {
+	raw, err := loadRawMailboxes(ctx, db)
+	if err != nil {
+		return nil, 0, err
+	}
+	out, unknown := resolveMailboxes(raw, accounts)
+	return out, unknown, nil
+}
+
+// resolveMailboxes turns mailbox rows into mailboxes with account and name.
+// unknown counts mailboxes of an account the names do not cover.
+func resolveMailboxes(raw []rawMailbox, accounts map[string]string) ([]indexMailbox, int) {
+	var out []indexMailbox
+	unknown := 0
+	for _, r := range raw {
+		scheme, host, path, ok := parseMailboxURL(r.url)
 		if !ok || path == "" {
 			continue
 		}
@@ -206,13 +314,14 @@ func loadMailboxes(ctx context.Context, db *sql.DB, accounts map[string]string) 
 		if scheme != "local" {
 			known, found := accounts[host]
 			if !found {
+				unknown++
 				continue // a removed account: its mail is not in Mail any more
 			}
 			account = known
 		}
-		out = append(out, indexMailbox{id: id, account: account, name: name, path: path})
+		out = append(out, indexMailbox{id: r.id, account: account, name: name, path: path})
 	}
-	return out, rows.Err()
+	return out, unknown
 }
 
 func selectMailboxes(all []indexMailbox, q SearchQuery) ([]indexMailbox, error) {
@@ -232,6 +341,12 @@ func selectMailboxes(all []indexMailbox, q SearchQuery) ([]indexMailbox, error) 
 			picked = append(picked, mb)
 			continue
 		}
+		if q.MailboxExact {
+			if foldText(mb.name) == wantMailbox || foldText(mb.path) == wantMailbox {
+				picked = append(picked, mb)
+			}
+			continue
+		}
 		if foldText(mb.name) == wantMailbox || strings.Contains(foldText(mb.path), wantMailbox) {
 			picked = append(picked, mb)
 		}
@@ -245,6 +360,44 @@ func selectMailboxes(all []indexMailbox, q SearchQuery) ([]indexMailbox, error) 
 func likeArg(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return "%" + r.Replace(foldText(s)) + "%"
+}
+
+// pageOf is the page size and the skip count of a query: a limit of 0 means
+// 50, nothing is above maxSearchLimit, and a negative offset is 0.
+func pageOf(q SearchQuery) (limit, offset int) {
+	limit = q.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > maxSearchLimit {
+		limit = maxSearchLimit
+	}
+	offset = q.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
+}
+
+// newSummary builds the one value a search returns for a message. date is in
+// unix seconds. The index engine and the XCOM Broker client both use it, so
+// they cannot drift apart.
+func newSummary(id int64, subject, address, name string, date int64, read bool, mb indexMailbox, flagged, hasAttachment bool) MessageSummary {
+	sender := address
+	if name != "" {
+		sender = name + " <" + address + ">"
+	}
+	return MessageSummary{
+		ID:            strconv.FormatInt(id, 10),
+		Subject:       subject,
+		Sender:        sender,
+		Date:          time.Unix(date, 0).UTC(),
+		Read:          read,
+		Mailbox:       mb.name,
+		Account:       mb.account,
+		Flagged:       flagged,
+		HasAttachment: hasAttachment,
+	}
 }
 
 // Search runs the query. Without an account or mailbox it covers everything.
@@ -263,7 +416,7 @@ func (e *IndexEngine) Search(ctx context.Context, q SearchQuery) (SearchResult, 
 	if err != nil {
 		return SearchResult{}, err
 	}
-	mailboxes, err := loadMailboxes(ctx, db, accounts)
+	mailboxes, err := e.mailboxesFor(ctx, db, accounts)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -309,16 +462,27 @@ func (e *IndexEngine) Search(ctx context.Context, q SearchQuery) (SearchResult, 
 	if schema.hasPrefix {
 		subjectCol = "COALESCE(m.subject_prefix, '') || COALESCE(s.subject, '')"
 	}
-	readCol, globalCol := "1", "0"
+	readCol, globalCol, flaggedCol, attCol := "1", "0", "0", "0"
 	if schema.hasRead {
 		readCol = "COALESCE(m.read, 0)"
 	}
 	if schema.hasGlobalID {
 		globalCol = "COALESCE(m.global_message_id, 0)"
 	}
+	if schema.hasFlagged {
+		flaggedCol = "COALESCE(m.flagged, 0)"
+	}
+	if schema.hasAttachments {
+		attCol = "EXISTS(SELECT 1 FROM attachments at0 WHERE at0.message = m.ROWID)"
+	}
+	extraJoin := ""
 
 	where := []string{"m.mailbox IN (" + strings.Join(ids, ",") + ")"}
 	args := []any{}
+	if q.conversation != 0 {
+		where = append(where, "m.conversation_id = ?")
+		args = append(args, q.conversation)
+	}
 	if schema.hasDeleted {
 		where = append(where, "COALESCE(m.deleted, 0) = 0")
 	}
@@ -349,71 +513,139 @@ func (e *IndexEngine) Search(ctx context.Context, q SearchQuery) (SearchResult, 
 		where = append(where, "m.date_received <= ?")
 		args = append(args, q.DateTo.Unix()-shift)
 	}
+	if q.ReadOnly {
+		if !schema.hasRead {
+			return SearchResult{}, errNoIndexFeature("read column")
+		}
+		where = append(where, "COALESCE(m.read, 0) = 1")
+	}
+	if q.FlaggedOnly {
+		if !schema.hasFlagged {
+			return SearchResult{}, errNoIndexFeature("flagged column")
+		}
+		where = append(where, "COALESCE(m.flagged, 0) = 1")
+	}
+	if q.HasAttachment || q.Filename != "" {
+		if !schema.hasAttachments {
+			return SearchResult{}, errNoIndexFeature("attachments table")
+		}
+		cond := "EXISTS(SELECT 1 FROM attachments at1 WHERE at1.message = m.ROWID"
+		if q.Filename != "" {
+			cond += ` AND fold(COALESCE(at1.name, '')) LIKE ? ESCAPE '\'`
+			args = append(args, likeArg(q.Filename))
+		}
+		where = append(where, cond+")")
+	}
+	for _, rc := range []struct {
+		value string
+		cc    bool
+	}{{q.To, false}, {q.Cc, true}} {
+		if rc.value == "" {
+			continue
+		}
+		if !schema.hasRecipients || (rc.cc && !schema.hasRecipientType) {
+			return SearchResult{}, errNoIndexFeature("recipients table")
+		}
+		cond := `EXISTS(SELECT 1 FROM recipients r1 JOIN addresses ra ON r1.address = ra.ROWID WHERE r1.message = m.ROWID AND (fold(COALESCE(ra.address, '')) LIKE ? ESCAPE '\'`
+		args = append(args, likeArg(rc.value))
+		if schema.hasComment {
+			cond += ` OR fold(COALESCE(ra.comment, '')) LIKE ? ESCAPE '\'`
+			args = append(args, likeArg(rc.value))
+		}
+		cond += ")"
+		if rc.cc {
+			cond += " AND r1.type = " + strconv.Itoa(recipientTypeCc)
+		}
+		where = append(where, cond+")")
+	}
+	if len(q.Words) > 0 {
+		summaryCol := "''"
+		if schema.hasSummary {
+			extraJoin = "LEFT JOIN summaries su ON m.summary = su.ROWID"
+			summaryCol = "COALESCE(su.summary, '')"
+		}
+		for _, w := range q.Words {
+			where = append(where, `(fold(COALESCE(s.subject, '')) LIKE ? ESCAPE '\' OR fold(`+senderAddr+`) LIKE ? ESCAPE '\' OR fold(`+senderName+`) LIKE ? ESCAPE '\' OR fold(`+summaryCol+`) LIKE ? ESCAPE '\')`)
+			arg := likeArg(w)
+			args = append(args, arg, arg, arg, arg)
+		}
+	}
 
-	limit := q.Limit
-	if limit <= 0 {
-		limit = 50
+	limit, offset := pageOf(q)
+	order := "DESC"
+	if q.Ascending {
+		order = "ASC"
 	}
-	if limit > maxSearchLimit {
-		limit = maxSearchLimit
-	}
-	query := fmt.Sprintf(`SELECT m.ROWID, %s, %s, %s, m.mailbox, COALESCE(m.date_received, 0), %s, %s
+	query := fmt.Sprintf(`SELECT m.ROWID, %s, %s, %s, m.mailbox, COALESCE(m.date_received, 0), %s, %s, %s, %s
 FROM messages m
 LEFT JOIN subjects s ON m.subject = s.ROWID
 %s
+%s
 WHERE %s
-ORDER BY m.date_received DESC
-LIMIT ?`, subjectCol, senderAddr, senderName, readCol, globalCol, senderJoin, strings.Join(where, " AND "))
-	// Gmail lists one message in several mailboxes, so fetch extra and dedupe.
-	args = append(args, limit*4+1)
-
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return SearchResult{}, err
+ORDER BY m.date_received %s, m.ROWID %s
+LIMIT ?`, subjectCol, senderAddr, senderName, readCol, globalCol, flaggedCol, attCol, senderJoin, extraJoin, strings.Join(where, " AND "), order, order)
+	// Gmail lists one message in several mailboxes, so read more rows than the
+	// page holds and merge the copies. window is how many rows one try reads.
+	// used reports how many it got: fewer than window means the index had no
+	// more rows that match.
+	readWindow := func(window int) (msgs []MessageSummary, more bool, used int, err error) {
+		rows, err := db.QueryContext(ctx, query, append(args[:len(args):len(args)], window)...)
+		if err != nil {
+			return nil, false, 0, err
+		}
+		defer rows.Close()
+		seen := map[int64]int{}
+		for rows.Next() {
+			used++
+			var id, mailboxID, date, global int64
+			var read, flagged, hasAtt int
+			var subject, address, name string
+			if err := rows.Scan(&id, &subject, &address, &name, &mailboxID, &date, &read, &global, &flagged, &hasAtt); err != nil {
+				return nil, false, 0, err
+			}
+			mb := byID[mailboxID]
+			msg := newSummary(id, subject, address, name, date+shift, read != 0, mb, flagged != 0, hasAtt != 0)
+			if global != 0 {
+				if at, dup := seen[global]; dup {
+					if isAllMail(msgs[at].Mailbox) && !isAllMail(mb.name) {
+						msgs[at] = msg // prefer the real folder over Gmail's All Mail
+					}
+					continue
+				}
+				seen[global] = len(msgs)
+			}
+			if len(msgs) >= offset+limit {
+				return msgs, true, used, rows.Err()
+			}
+			msgs = append(msgs, msg)
+		}
+		return msgs, false, used, rows.Err()
 	}
-	defer rows.Close()
 
+	// A window that copies used up before the page was known to be complete
+	// is read again, wider. A page is never cut short without saying so, and
+	// More is never wrong.
 	var msgs []MessageSummary
-	seen := map[int64]int{}
-	more := false
-	for rows.Next() {
-		var id, mailboxID, date, global int64
-		var read int
-		var subject, address, name string
-		if err := rows.Scan(&id, &subject, &address, &name, &mailboxID, &date, &read, &global); err != nil {
+	more, complete := false, false
+	for _, perMessage := range copyWindows {
+		window := (offset+limit)*perMessage + 1
+		var used int
+		msgs, more, used, err = readWindow(window)
+		if err != nil {
 			return SearchResult{}, err
 		}
-		mb := byID[mailboxID]
-		sender := address
-		if name != "" {
-			sender = name + " <" + address + ">"
-		}
-		msg := MessageSummary{
-			ID:      strconv.FormatInt(id, 10),
-			Subject: subject,
-			Sender:  sender,
-			Date:    time.Unix(date+shift, 0).UTC(),
-			Read:    read != 0,
-			Mailbox: mb.name,
-			Account: mb.account,
-		}
-		if global != 0 {
-			if at, dup := seen[global]; dup {
-				if isAllMail(msgs[at].Mailbox) && !isAllMail(mb.name) {
-					msgs[at] = msg // prefer the real folder over Gmail's All Mail
-				}
-				continue
-			}
-			seen[global] = len(msgs)
-		}
-		if len(msgs) >= limit {
-			more = true
+		if more || used < window {
+			complete = true
 			break
 		}
-		msgs = append(msgs, msg)
 	}
-	if err := rows.Err(); err != nil {
-		return SearchResult{}, err
+	if !complete {
+		return SearchResult{}, ErrTooManyCopies
+	}
+	if offset >= len(msgs) {
+		msgs = nil
+	} else {
+		msgs = msgs[offset:]
 	}
 	for i := range msgs {
 		msgs[i].ID = encodeMessageRef(msgs[i].Account, msgs[i].Mailbox, msgs[i].ID)
@@ -428,6 +660,8 @@ var sentMailboxNames = map[string]bool{
 	"odoslane": true, "odoslana posta": true, "odoslane spravy": true, "odoslane polozky": true,
 	"gesendet": true, "gesendete objekte": true, "gesendete nachrichten": true,
 	"enviados": true, "enviadas": true, "itens enviados": true, "mensagens enviadas": true,
+	"e-mails enviados": true, "emails enviados": true, "correio enviado": true,
+	"gesendete elemente": true, "gesendete e-mails": true,
 }
 
 // KnownRecipient reports whether address received mail from a sent-mail folder.
@@ -491,7 +725,7 @@ func (e *IndexEngine) SentMessages(ctx context.Context, size, page int) ([]SentR
 		return nil, err
 	}
 	defer db.Close()
-	mailboxes, err := loadMailboxes(ctx, db, accounts)
+	mailboxes, err := e.mailboxesFor(ctx, db, accounts)
 	if err != nil {
 		return nil, err
 	}
@@ -549,7 +783,8 @@ WHERE (n + ?) % ? = 0 LIMIT ?`, page, stride, size)
 
 func isAllMail(name string) bool {
 	n := foldText(name)
-	return n == "all mail" || n == "tous les messages" || n == "vsetky spravy"
+	return n == "all mail" || n == "tous les messages" || n == "vsetky spravy" ||
+		n == "alle nachrichten" || n == "todo o correio" || n == "todos os e-mails"
 }
 
 // AccountHosts lists the account ids in the mailbox URLs, each mapped to itself.
@@ -659,4 +894,128 @@ func (e *IndexEngine) Check(ctx context.Context) (IndexReport, error) {
 		}
 	}
 	return r, rows.Err()
+}
+
+// recipientTypeCc is the recipients.type value of a cc recipient (0 is to,
+// 2 is bcc). doctor prints the counts per type so this can be checked.
+const recipientTypeCc = 1
+
+// ErrNoThreads means the index has no conversation column.
+var ErrNoThreads = errors.New("this Mac's mail index has no conversations, so only the one message can be shown")
+
+// Thread lists every message of the conversation numericID belongs to, in
+// every folder except trash and junk, oldest first, Gmail copies merged.
+func (e *IndexEngine) Thread(ctx context.Context, numericID string) (SearchResult, error) {
+	id, err := strconv.ParseInt(strings.TrimSpace(numericID), 10, 64)
+	if err != nil {
+		return SearchResult{}, errors.New("message id must be a number")
+	}
+	db, err := e.open()
+	if err != nil {
+		return SearchResult{}, err
+	}
+	schema, err := readSchema(ctx, db)
+	if err != nil {
+		db.Close()
+		return SearchResult{}, err
+	}
+	if !schema.hasConversation {
+		db.Close()
+		return SearchResult{}, ErrNoThreads
+	}
+	var conv sql.NullInt64
+	err = db.QueryRowContext(ctx, "SELECT conversation_id FROM messages WHERE ROWID = ?", id).Scan(&conv)
+	db.Close()
+	if errors.Is(err, sql.ErrNoRows) {
+		return SearchResult{}, fmt.Errorf("message %d is not in the mail index", id)
+	}
+	if err != nil {
+		return SearchResult{}, err
+	}
+	if !conv.Valid || conv.Int64 == 0 {
+		return SearchResult{}, ErrNoThreads
+	}
+	return e.Search(ctx, SearchQuery{Limit: maxSearchLimit, Ascending: true, conversation: conv.Int64})
+}
+
+// Ref turns a bare numeric message id into a full reference (account,
+// mailbox and id), so the slow Mail lookup knows where to look.
+func (e *IndexEngine) Ref(ctx context.Context, numericID string) (string, error) {
+	id, err := strconv.ParseInt(strings.TrimSpace(numericID), 10, 64)
+	if err != nil {
+		return "", errors.New("message id must be a number")
+	}
+	accounts, err := e.accounts(ctx)
+	if err != nil {
+		return "", err
+	}
+	db, err := e.open()
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var box int64
+	err = db.QueryRowContext(ctx, "SELECT mailbox FROM messages WHERE ROWID = ?", id).Scan(&box)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("message %d is not in the mail index", id)
+	}
+	if err != nil {
+		return "", err
+	}
+	mailboxes, err := e.mailboxesFor(ctx, db, accounts)
+	if err != nil {
+		return "", err
+	}
+	for _, mb := range mailboxes {
+		if mb.id == box {
+			return encodeMessageRef(mb.account, mb.name, strconv.FormatInt(id, 10)), nil
+		}
+	}
+	return "", fmt.Errorf("message %d is in a mailbox of an account Mail no longer has", id)
+}
+
+// IndexFeatures is what doctor prints about the index: which filters work
+// here and how recipients are typed. Counts only, never content.
+type IndexFeatures struct {
+	Messages       int64
+	Flagged        bool
+	Threads        bool
+	Previews       bool
+	Attachments    bool
+	Recipients     bool
+	RecipientTypes map[int]int64
+}
+
+func (e *IndexEngine) Features(ctx context.Context) (IndexFeatures, error) {
+	db, err := e.open()
+	if err != nil {
+		return IndexFeatures{}, err
+	}
+	defer db.Close()
+	schema, err := readSchema(ctx, db)
+	if err != nil {
+		return IndexFeatures{}, err
+	}
+	f := IndexFeatures{Flagged: schema.hasFlagged, Threads: schema.hasConversation, Previews: schema.hasSummary, Attachments: schema.hasAttachments, Recipients: schema.hasRecipients}
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM messages").Scan(&f.Messages); err != nil {
+		return f, err
+	}
+	if schema.hasRecipientType {
+		rows, err := db.QueryContext(ctx, "SELECT COALESCE(type, -1), COUNT(*) FROM recipients GROUP BY type")
+		if err != nil {
+			return f, err
+		}
+		defer rows.Close()
+		f.RecipientTypes = map[int]int64{}
+		for rows.Next() {
+			var t int
+			var n int64
+			if err := rows.Scan(&t, &n); err != nil {
+				return f, err
+			}
+			f.RecipientTypes[t] = n
+		}
+		return f, rows.Err()
+	}
+	return f, nil
 }

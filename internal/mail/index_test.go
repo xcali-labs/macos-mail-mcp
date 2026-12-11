@@ -166,6 +166,99 @@ func TestIndexSearchLimitReportsMore(t *testing.T) {
 	}
 }
 
+// TestIndexManyCopiesNeverCutAPageShort: one email that sits in many folders
+// has one index row per copy. A search that reads too few rows for its page
+// used to return a short page and say there was nothing more.
+func TestIndexManyCopiesNeverCutAPageShort(t *testing.T) {
+	path := buildIndex(t, true)
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := int64(1793000000)
+	stmts := []string{`INSERT INTO subjects VALUES (50,'copied note'),(51,'flood')`}
+	// 60 emails, each with 7 copies: six in INBOX and one in All Mail.
+	for e := 0; e < 60; e++ {
+		for c := 0; c < 7; c++ {
+			box := 1
+			if c == 6 {
+				box = 2
+			}
+			stmts = append(stmts, fmt.Sprintf(`INSERT INTO messages VALUES (%d,50,10,%d,%d,1,0,%d)`, 2000+e*10+c, box, base-5000-int64(e), 9000+e))
+		}
+	}
+	// 2 emails with 70 copies each: more than the widest window can merge.
+	for e := 0; e < 2; e++ {
+		for c := 0; c < 70; c++ {
+			stmts = append(stmts, fmt.Sprintf(`INSERT INTO messages VALUES (%d,51,10,1,%d,1,0,%d)`, 5000+e*100+c, base-9000-int64(e), 9500+e))
+		}
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatalf("%s: %v", s, err)
+		}
+	}
+	db.Close()
+
+	e := NewIndexEngine(path, testAccounts)
+	ctx := context.Background()
+	page := func(subject string, limit, offset int) ([]string, bool, error) {
+		res, err := e.Search(ctx, SearchQuery{SubjectContains: subject, Limit: limit, Offset: offset})
+		ids := []string{}
+		for _, m := range res.Messages {
+			ref, refErr := decodeMessageRef(m.ID)
+			if refErr != nil {
+				t.Fatalf("id %q: %v", m.ID, refErr)
+			}
+			if ref.Mailbox != "INBOX" {
+				t.Fatalf("the All Mail copy was kept: %+v", m)
+			}
+			ids = append(ids, ref.NumericID)
+		}
+		return ids, res.More, err
+	}
+	want := func(from, to int) []string {
+		ids := []string{}
+		for e := from; e < to; e++ {
+			ids = append(ids, fmt.Sprint(2000+e*10+5))
+		}
+		return ids
+	}
+	cases := []struct {
+		limit, offset int
+		from, to      int
+		more          bool
+	}{
+		{50, 0, 0, 50, true},
+		{50, 50, 50, 60, false},
+		{10, 0, 0, 10, true},
+		{10, 50, 50, 60, false},
+		{3, 57, 57, 60, false},
+		{3, 56, 56, 59, true},
+		{200, 0, 0, 60, false},
+	}
+	for _, c := range cases {
+		ids, more, err := page("copied", c.limit, c.offset)
+		if err != nil {
+			t.Fatalf("limit %d offset %d: %v", c.limit, c.offset, err)
+		}
+		if fmt.Sprint(ids) != fmt.Sprint(want(c.from, c.to)) || more != c.more {
+			t.Fatalf("limit %d offset %d: got %d ids %v more=%v, want emails %d to %d more=%v", c.limit, c.offset, len(ids), ids, more, c.from, c.to, c.more)
+		}
+	}
+
+	// One email wanted, 70 copies of it: the widest window (1*64+1 rows) is
+	// used up before a second email shows, so the search refuses.
+	if _, _, err := page("flood", 1, 0); !errors.Is(err, ErrTooManyCopies) {
+		t.Fatalf("70 copies of one email, limit 1: want ErrTooManyCopies, got %v", err)
+	}
+	// Three wanted: the widest window (3*64+1 rows) holds all 140 rows.
+	ids, more, err := page("flood", 3, 0)
+	if err != nil || more || fmt.Sprint(ids) != "[5069 5169]" {
+		t.Fatalf("flood, limit 3: ids %v more=%v err=%v", ids, more, err)
+	}
+}
+
 func TestIndexIsNeverWritten(t *testing.T) {
 	path := buildIndex(t, true)
 	e := NewIndexEngine(path, testAccounts)
@@ -203,6 +296,11 @@ func TestClientFallsBackToMailWhenIndexFails(t *testing.T) {
 		t.Fatalf("a bad search must not fall back: %v", err)
 	}
 
+	c.UseIndex(failingIndex{ErrTooManyCopies}, false)
+	if _, err := c.SearchMessages(context.Background(), SearchQuery{Account: "Google"}); err != ErrTooManyCopies {
+		t.Fatalf("a page that cannot be listed in full must not fall back to the engine that sees less: %v", err)
+	}
+
 	c.UseIndex(failingIndex{errors.New("no permission")}, true)
 	if _, err := c.SearchMessages(context.Background(), SearchQuery{Account: "Google"}); err == nil {
 		t.Fatal("index-only mode must return the error")
@@ -232,11 +330,11 @@ func TestKnownRecipientCountsOnlySentMail(t *testing.T) {
 	e := NewIndexEngine(path, testAccounts)
 	ctx := context.Background()
 	for addr, want := range map[string]bool{
-		"friend@example.com": true,
-		"FRIEND@example.com": true,
-		"thief@example.net":  false, // in the address table, never written to
+		"friend@example.com":  true,
+		"FRIEND@example.com":  true,
+		"thief@example.net":   false, // in the address table, never written to
 		"info@banque.example": false, // a sender she never wrote to
-		"nobody@example.com": false,
+		"nobody@example.com":  false,
 	} {
 		got, err := e.KnownRecipient(ctx, addr)
 		if err != nil {

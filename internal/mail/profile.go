@@ -23,9 +23,10 @@ const (
 // assistant. It is the only place anything personal lives. Everything in it is
 // a preference: it cannot change who a draft may go to or what the tools do.
 type Profile struct {
-	Voice   string    `json:"voice"`
-	Rules   []Rule    `json:"rules"`
-	Updated time.Time `json:"updated"`
+	Voice    string            `json:"voice"`
+	Rules    []Rule            `json:"rules"`
+	Contacts map[string]string `json:"contacts,omitempty"`
+	Updated  time.Time         `json:"updated"`
 }
 
 // Rule is one thing the user taught, numbered so it can be forgotten.
@@ -244,10 +245,14 @@ type SentSample struct {
 }
 
 // SampleSentMail returns the user's own words from sent mail, spread over time.
-// It needs the index, so it needs Full Disk Access.
+// It uses the direct SentLister when present, or searches Sent folders through
+// the index engine (including XCOM Broker).
 func (c *Client) SampleSentMail(ctx context.Context, page int) ([]SentSample, error) {
 	if c.sent == nil {
-		return nil, errors.New("reading sent mail needs Full Disk Access for this app. Tell the user this must be set up first")
+		if c.HasIndex() {
+			return c.sampleSentViaIndex(ctx, page)
+		}
+		return nil, errors.New("reading sent mail is not available on this setup: XCOM Broker does not serve sent mail yet. Tell the user; do not ask them for Full Disk Access")
 	}
 	refs, err := c.sent.SentMessages(ctx, sampleSize, page)
 	if err != nil {
@@ -268,6 +273,423 @@ func (c *Client) SampleSentMail(ctx context.Context, page int) ([]SentSample, er
 		}
 		out = append(out, SentSample{To: r.To, Date: r.Date.Format("2006-01-02"), Words: string(words)})
 	}
+	return out, nil
+}
+
+func (c *Client) sampleSentViaIndex(ctx context.Context, page int) ([]SentSample, error) {
+	if page < 0 {
+		page = 0
+	}
+	boxes, err := c.IndexMailboxes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var sentFolders []string
+	seenFolder := map[string]bool{}
+	for _, mb := range boxes {
+		if isSentMailbox(mb.Name) {
+			if k := foldText(mb.Name); !seenFolder[k] {
+				seenFolder[k] = true
+				sentFolders = append(sentFolders, mb.Name)
+			}
+		}
+	}
+	if len(sentFolders) == 0 {
+		return nil, errors.New("no sent folder found")
+	}
+	var ownAddrs []string
+	if raw, err := c.runScript(ctx, buildOwnAddressesScript()); err == nil {
+		for _, a := range strings.Split(raw, RecordSep) {
+			if a = strings.TrimSpace(a); a != "" && alnumCount(a) >= 2 {
+				ownAddrs = append(ownAddrs, a)
+			}
+		}
+	}
+	if len(ownAddrs) == 0 {
+		ownAddrs = []string{"com"}
+	}
+	var out []SentSample
+	seenID := map[string]bool{}
+	for _, folder := range sentFolders {
+		for _, own := range ownAddrs {
+			res, err := c.SearchMessages(ctx, SearchQuery{
+				Mailbox:        folder,
+				MailboxExact:   true,
+				SenderContains: own,
+				Limit:          sampleSize,
+				Offset:         page * sampleSize,
+			})
+			if err != nil {
+				continue
+			}
+			for _, sm := range res.Messages {
+				if seenID[sm.ID] {
+					continue
+				}
+				seenID[sm.ID] = true
+				m, err := c.GetMessage(ctx, sm.ID, true)
+				if err != nil {
+					continue
+				}
+				words := []rune(OwnWords(m.Body))
+				if len(words) < 20 {
+					continue
+				}
+				if len(words) > sampleRunes {
+					words = words[:sampleRunes]
+				}
+				to := ""
+				if len(m.Recipients) > 0 {
+					to = m.Recipients[0]
+				}
+				out = append(out, SentSample{To: to, Date: m.Date.Format("2006-01-02"), Words: string(words)})
+				if len(out) >= sampleSize {
+					return out, nil
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// ContactMessage is a brief summary of a message received from a contact,
+// including their own words when it is a 1-on-1 message.
+type ContactMessage struct {
+	Sender   string `json:"sender"`
+	Date     string `json:"date"`
+	Subject  string `json:"subject"`
+	OneOnOne bool   `json:"one_on_one,omitempty"`
+	Words    string `json:"words,omitempty"`
+}
+
+// ContactProfileResult holds how the user communicates with one specific person:
+// saved notes, known email addresses, detected language/greeting/formality/sign-off,
+// samples of emails the user sent them, and recent messages received from them.
+type ContactProfileResult struct {
+	Contact           string           `json:"contact"`
+	StyleSummary      string           `json:"style_summary,omitempty"`
+	SavedProfile      string           `json:"saved_profile,omitempty"`
+	DetectedLanguage  string           `json:"detected_language,omitempty"`
+	DetectedFormality string           `json:"detected_formality,omitempty"`
+	DetectedGreetings []string         `json:"detected_greetings,omitempty"`
+	DetectedSignOffs  []string         `json:"detected_sign_offs,omitempty"`
+	Addresses         []string         `json:"addresses,omitempty"`
+	SentSamples       []SentSample     `json:"sent_samples,omitempty"`
+	Received          []ContactMessage `json:"received,omitempty"`
+}
+
+var (
+	slovakWordsRe     = regexp.MustCompile(`(?i)\b(ahoj|ďakujem|dakujem|prosím|prosim|posielam|píšem|pisem|môžeš|mozes|výpis|vypis|účet|ucet|dnes|veľmi|velmi|pekne|pozdravom)\b`)
+	frenchWordsRe     = regexp.MustCompile(`(?i)\b(bonjour|merci|cordialement|veuillez|madame|monsieur|salut|bisous|bises|voici|pourriez|pouvez|pièce|jointe|extrait)\b`)
+	portugueseWordsRe = regexp.MustCompile(`(?i)\b(olá|ola|obrigado|obrigada|bom dia|boa tarde|cumprimentos|envio|anexo|conta)\b`)
+	germanWordsRe     = regexp.MustCompile(`(?i)\b(hallo|liebe|lieber|danke|vielen dank|grüße|grusse|freundlichen|bitte|anhang)\b`)
+	englishWordsRe    = regexp.MustCompile(`(?i)\b(hello|hi|dear|thanks|thank you|regards|best|please|attached|find)\b`)
+
+	informalMarkersRe = regexp.MustCompile(`(?i)\b(ahoj|čau|cau|posielam ti|píšem ti|pisem ti|môžeš|mozes|prosím ťa|prosim ta|si mi|salut|coucou|bisous|bises|tu peux|peux-tu|je t'envoie|t'as)\b`)
+	formalMarkersRe   = regexp.MustCompile(`(?i)\b(dobrý deň|dobry den|vážený|vazeny|vážená|vazena|posielam vám|môžete|mozete|prosím vás|madame|monsieur|veuillez|cordialement|pouvez-vous|vous prie)\b`)
+
+	greetingLineRe = regexp.MustCompile(`(?i)^(ahoj|čau|cau|milý|mily|milá|mila|dobrý|dobry|vážený|vazeny|vážená|vazena|bonjour|salut|coucou|cher|chère|chere|madame|monsieur|hello|hi|dear|olá|ola|bom dia|boa tarde|hallo|liebe|lieber)\b`)
+	signOffLineRe  = regexp.MustCompile(`(?i)^(ďakujem|dakujem|s pozdravom|pekný deň|pekny den|merci|cordialement|bien à|bien a|bisous|bises|thanks|thank you|regards|best|obrigad|cumprimentos|danke|vielen dank|liebe grüße)\b`)
+)
+
+func detectLanguageAndStyle(texts []string) (lang, formality string, greetings, signOffs []string) {
+	joined := strings.Join(texts, "\n")
+	if strings.TrimSpace(joined) == "" {
+		return "", "", nil, nil
+	}
+	scores := map[string]int{
+		"Slovak":     len(slovakWordsRe.FindAllString(joined, -1)),
+		"French":     len(frenchWordsRe.FindAllString(joined, -1)),
+		"Portuguese": len(portugueseWordsRe.FindAllString(joined, -1)),
+		"German":     len(germanWordsRe.FindAllString(joined, -1)),
+		"English":    len(englishWordsRe.FindAllString(joined, -1)),
+	}
+	bestScore := 0
+	for _, candidate := range []string{"Slovak", "French", "Portuguese", "German", "English"} {
+		if scores[candidate] > bestScore {
+			bestScore = scores[candidate]
+			lang = candidate
+		}
+	}
+	inf := len(informalMarkersRe.FindAllString(joined, -1))
+	form := len(formalMarkersRe.FindAllString(joined, -1))
+	if inf > form && inf > 0 {
+		formality = "informal (ty/tu)"
+	} else if form > inf && form > 0 {
+		formality = "formal (vy/vous)"
+	}
+
+	seenGreet := map[string]bool{}
+	seenSign := map[string]bool{}
+	for _, t := range texts {
+		var lines []string
+		for _, ln := range strings.Split(t, "\n") {
+			if s := strings.TrimSpace(ln); s != "" {
+				lines = append(lines, s)
+			}
+		}
+		if len(lines) == 0 {
+			continue
+		}
+		first := lines[0]
+		if len([]rune(first)) <= 45 && greetingLineRe.MatchString(first) {
+			k := strings.ToLower(first)
+			if !seenGreet[k] {
+				seenGreet[k] = true
+				greetings = append(greetings, first)
+			}
+		}
+		if len(lines) >= 2 {
+			for idx := len(lines) - 1; idx >= len(lines)-2 && idx >= 1; idx-- {
+				cand := lines[idx]
+				if len([]rune(cand)) <= 45 && cand != first && signOffLineRe.MatchString(cand) {
+					k := strings.ToLower(cand)
+					if !seenSign[k] {
+						seenSign[k] = true
+						signOffs = append(signOffs, cand)
+					}
+					break
+				}
+			}
+		}
+	}
+	return lang, formality, greetings, signOffs
+}
+
+// SaveContactProfile saves a language and tone note for one contact in profile.json.
+func (c *Client) SaveContactProfile(ctx context.Context, contact, note string) error {
+	if c.profile == nil {
+		return errors.New("profile is not available")
+	}
+	contact = strings.TrimSpace(contact)
+	note = strings.TrimSpace(note)
+	if contact == "" || len([]rune(contact)) > 120 || hasControlChars(contact) {
+		return errors.New("contact name is required and must be plain text under 120 characters")
+	}
+	if err := c.checkTaught(note); err != nil {
+		return err
+	}
+	if len([]rune(note)) > maxVoiceRunes/2 {
+		return fmt.Errorf("the contact profile is too long: keep it under %d characters", maxVoiceRunes/2)
+	}
+	c.profile.mu.Lock()
+	defer c.profile.mu.Unlock()
+	p, err := c.profile.load()
+	if err != nil {
+		return err
+	}
+	if p.Contacts == nil {
+		p.Contacts = map[string]string{}
+	}
+	key := strings.ToLower(contact)
+	p.Contacts[key] = note
+	if err := c.profile.save(p); err != nil {
+		return err
+	}
+	c.audit("save_contact_profile", map[string]any{"contact": key, "characters": len([]rune(note))})
+	return nil
+}
+
+// ContactProfile inspects saved contact notes plus Sent and Inbox history with a
+// person or email address (prioritising 1-on-1 messages over CC/group threads)
+// so the assistant automatically mimics the user's real language, greeting,
+// formality and sign-off with that person.
+func (c *Client) ContactProfile(ctx context.Context, contact string) (ContactProfileResult, error) {
+	q := strings.TrimSpace(contact)
+	if q == "" || hasControlChars(q) || alnumCount(q) < 2 {
+		return ContactProfileResult{}, errors.New("contact must have at least 2 letters or digits")
+	}
+	out := ContactProfileResult{Contact: q}
+	var savedParts []string
+	if c.profile != nil {
+		if p, err := c.profile.Load(); err == nil {
+			ql := foldText(q)
+			for k, v := range p.Contacts {
+				kl := foldText(k)
+				if strings.Contains(kl, ql) || strings.Contains(ql, kl) || strings.Contains(foldText(v), ql) {
+					savedParts = append(savedParts, fmt.Sprintf("%s: %s", k, v))
+				}
+			}
+			for _, r := range p.Rules {
+				if strings.Contains(foldText(r.Text), ql) {
+					savedParts = append(savedParts, r.Text)
+				}
+			}
+		}
+	}
+	out.SavedProfile = strings.Join(savedParts, "\n")
+
+	seenAddr := map[string]bool{}
+	savedAddrSet := map[string]bool{}
+	addAddr := func(raw string) {
+		for _, a := range emailLike.FindAllString(raw, -1) {
+			al := strings.ToLower(strings.TrimSpace(a))
+			if al != "" && !seenAddr[al] {
+				seenAddr[al] = true
+				out.Addresses = append(out.Addresses, al)
+			}
+		}
+	}
+	for _, s := range savedParts {
+		addAddr(s)
+	}
+	for a := range seenAddr {
+		savedAddrSet[a] = true
+	}
+	matchesSavedOrQuery := func(raw string) bool {
+		if len(savedAddrSet) > 0 {
+			for _, a := range emailLike.FindAllString(raw, -1) {
+				if savedAddrSet[strings.ToLower(strings.TrimSpace(a))] {
+					return true
+				}
+			}
+			return false
+		}
+		return strings.Contains(foldText(raw), foldText(q))
+	}
+
+	var oneOnOneSent, groupSent []SentSample
+	if c.HasIndex() {
+		if boxes, err := c.IndexMailboxes(ctx); err == nil {
+			seenSent := map[string]bool{}
+			seenMsg := map[string]bool{}
+			for _, mb := range boxes {
+				if !isSentMailbox(mb.Name) && !isAllMail(leafName(mb.Name)) {
+					continue
+				}
+				fk := foldText(mb.Name)
+				if seenSent[fk] {
+					continue
+				}
+				seenSent[fk] = true
+				res, err := c.SearchMessages(ctx, SearchQuery{To: q, Mailbox: mb.Name, MailboxExact: true, Limit: 10})
+				if err != nil {
+					continue
+				}
+				for _, sm := range res.Messages {
+					if seenMsg[sm.ID] {
+						continue
+					}
+					seenMsg[sm.ID] = true
+					m, err := c.GetMessage(ctx, sm.ID, true)
+					if err != nil {
+						continue
+					}
+					matchedRec := false
+					for _, rec := range m.Recipients {
+						if matchesSavedOrQuery(rec) {
+							matchedRec = true
+							addAddr(rec)
+						}
+					}
+					if !matchedRec {
+						continue
+					}
+					words := []rune(OwnWords(m.Body))
+					if len(words) < 5 {
+						continue
+					}
+					if len(words) > 800 {
+						words = words[:800]
+					}
+					sample := SentSample{
+						To:    strings.Join(m.Recipients, ", "),
+						Date:  m.Date.Format("2006-01-02"),
+						Words: string(words),
+					}
+					if len(m.Recipients) <= 1 && len(m.CC) == 0 {
+						oneOnOneSent = append(oneOnOneSent, sample)
+					} else {
+						groupSent = append(groupSent, sample)
+					}
+					if len(oneOnOneSent) >= 6 {
+						break
+					}
+				}
+				if len(oneOnOneSent) >= 6 {
+					break
+				}
+			}
+		}
+	}
+	out.SentSamples = append(oneOnOneSent, groupSent...)
+	if len(out.SentSamples) > 6 {
+		out.SentSamples = out.SentSamples[:6]
+	}
+
+	var oneOnOneRecv, groupRecv []ContactMessage
+	if res, err := c.SearchMessages(ctx, SearchQuery{SenderContains: q, Limit: 8}); err == nil {
+		for _, sm := range res.Messages {
+			if !matchesSavedOrQuery(sm.Sender) {
+				continue
+			}
+			addAddr(sm.Sender)
+			dateStr := ""
+			if !sm.Date.IsZero() {
+				dateStr = sm.Date.Format("2006-01-02")
+			}
+			cm := ContactMessage{
+				Sender:  sm.Sender,
+				Date:    dateStr,
+				Subject: sm.Subject,
+			}
+			if m, err := c.GetMessage(ctx, sm.ID, true); err == nil {
+				isDirect := len(m.Recipients) <= 1 && len(m.CC) == 0
+				cm.OneOnOne = isDirect
+				if isDirect {
+					w := []rune(OwnWords(m.Body))
+					if len(w) > 500 {
+						w = w[:500]
+					}
+					cm.Words = string(w)
+					oneOnOneRecv = append(oneOnOneRecv, cm)
+					continue
+				}
+			}
+			groupRecv = append(groupRecv, cm)
+		}
+	}
+	out.Received = append(oneOnOneRecv, groupRecv...)
+	if len(out.Received) > 6 {
+		out.Received = out.Received[:6]
+	}
+
+	var analysisTexts []string
+	for _, s := range oneOnOneSent {
+		analysisTexts = append(analysisTexts, s.Words)
+	}
+	if len(analysisTexts) == 0 {
+		for _, r := range oneOnOneRecv {
+			if r.Words != "" {
+				analysisTexts = append(analysisTexts, r.Words)
+			}
+		}
+	}
+	if len(analysisTexts) == 0 {
+		for _, s := range out.SentSamples {
+			analysisTexts = append(analysisTexts, s.Words)
+		}
+	}
+	out.DetectedLanguage, out.DetectedFormality, out.DetectedGreetings, out.DetectedSignOffs = detectLanguageAndStyle(analysisTexts)
+
+	var summaryParts []string
+	if out.SavedProfile != "" {
+		summaryParts = append(summaryParts, "Saved profile: "+out.SavedProfile)
+	}
+	if out.DetectedLanguage != "" {
+		line := "Mined 1-on-1 email style: language=" + out.DetectedLanguage
+		if out.DetectedFormality != "" {
+			line += ", formality=" + out.DetectedFormality
+		}
+		if len(out.DetectedGreetings) > 0 {
+			line += ", greetings=[" + strings.Join(out.DetectedGreetings, " | ") + "]"
+		}
+		if len(out.DetectedSignOffs) > 0 {
+			line += ", sign-offs=[" + strings.Join(out.DetectedSignOffs, " | ") + "]"
+		}
+		summaryParts = append(summaryParts, line+". Mimic this exact greeting, language, formality and sign-off.")
+	}
+	out.StyleSummary = strings.Join(summaryParts, " ")
 	return out, nil
 }
 

@@ -50,6 +50,13 @@ type Client struct {
 
 	profile *ProfileStore
 	sent    SentLister
+
+	// Attachments: where save_attachment writes, the runner for macOS's own
+	// text converters, and how a saved file is marked as downloaded.
+	save       SaveFolders
+	commands   CommandRunner
+	quarantine func(ctx context.Context, path string) error
+	attCache   attachmentCache
 }
 
 // mailWaitBudget is how long one tool call waits for a busy Mail. The client's
@@ -109,23 +116,55 @@ func (c *Client) audit(action string, fields map[string]any) {
 	}
 }
 
+// knownRecipientViaIndex asks the index (including XCOM Broker when direct index
+// access is off) whether the user has sent mail to addr in any Sent or All Mail folder.
+func (c *Client) knownRecipientViaIndex(ctx context.Context, addr string) (bool, error) {
+	boxes, err := c.IndexMailboxes(ctx)
+	if err != nil {
+		return false, err
+	}
+	seen := map[string]bool{}
+	var sentFolders []string
+	for _, mb := range boxes {
+		if !isSentMailbox(mb.Name) && !isAllMail(leafName(mb.Name)) {
+			continue
+		}
+		if k := foldText(mb.Name); !seen[k] {
+			seen[k] = true
+			sentFolders = append(sentFolders, mb.Name)
+		}
+	}
+	if len(sentFolders) == 0 {
+		return false, nil
+	}
+	for _, folder := range sentFolders {
+		res, err := c.SearchMessages(ctx, SearchQuery{To: addr, Mailbox: folder, MailboxExact: true, Limit: 1})
+		if err != nil {
+			return false, err
+		}
+		if len(res.Messages) > 0 || res.More {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // checkRecipients fails closed: with no checker and no allow file, only the user's
 // own addresses pass.
 func (c *Client) checkRecipients(ctx context.Context, addrs []string) error {
-	allowed := map[string]bool{}
-	if c.allowFile != "" {
-		if data, err := os.ReadFile(c.allowFile); err == nil {
-			for _, line := range strings.Split(string(data), "\n") {
-				if a := strings.ToLower(strings.TrimSpace(line)); a != "" && !strings.HasPrefix(a, "#") {
-					allowed[a] = true
-				}
-			}
-		}
-	}
+	allowed := c.allowFileAddresses()
+	// A check that could not be made is not a "no" (U1: errors are honest): if
+	// Mail did not answer for the own addresses, or the lookup of sent mail
+	// failed, an address not known is refused with that reason instead.
+	checkFailed := false
 	if raw, err := c.runScript(ctx, buildOwnAddressesScript()); err == nil {
 		for _, a := range strings.Split(raw, RecordSep) {
 			allowed[strings.ToLower(strings.TrimSpace(a))] = true
 		}
+	} else if IsGateError(err) {
+		return err // the switch is off: say that, not something about recipients
+	} else {
+		checkFailed = true
 	}
 	for _, addr := range addrs {
 		a := strings.ToLower(strings.TrimSpace(addr))
@@ -137,14 +176,120 @@ func (c *Client) checkRecipients(ctx context.Context, addrs []string) error {
 			ok, err := c.recipients.KnownRecipient(ctx, a)
 			if err != nil {
 				c.logger.Warn("recipient check failed", slog.String("error", err.Error()))
+				checkFailed = true
 			}
 			known = ok && err == nil
+		} else if c.HasIndex() {
+			ok, err := c.knownRecipientViaIndex(ctx, a)
+			if err != nil {
+				c.logger.Warn("broker recipient check failed", slog.String("error", err.Error()))
+				checkFailed = true
+			}
+			known = ok && err == nil
+		}
+		if !known && checkFailed {
+			return fmt.Errorf("nothing was saved: Mail did not answer when asked whether %s is someone the user has written to. Try again in a moment", addr)
 		}
 		if !known {
 			return fmt.Errorf("nothing was saved: %s is not someone the user has written to before. Tell the user this. To write to a new address they must start the email themselves in Apple Mail", addr)
 		}
 	}
 	return nil
+}
+
+// allowFileAddresses is the owner's allow file, one address per line, in
+// lower case. A missing file is none.
+func (c *Client) allowFileAddresses() map[string]bool {
+	allowed := map[string]bool{}
+	if c.allowFile != "" {
+		if data, err := os.ReadFile(c.allowFile); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				if a := strings.ToLower(strings.TrimSpace(line)); a != "" && !strings.HasPrefix(a, "#") {
+					allowed[a] = true
+				}
+			}
+		}
+	}
+	return allowed
+}
+
+// checkDraftRecipients checks recipients for an unsent draft.
+//
+// With allowNew false (the CLI draft command) it is checkRecipients: an
+// address the user has never written to is refused and nothing is saved.
+//
+// With allowNew true (the MCP create_draft and forward_draft tools) an XCOM
+// switch that is off still stops the draft, but any valid address is
+// saved. Every address the user has never written to, and every address that
+// could not be checked, is named in the warning returned with the draft, so
+// the person sees it before pressing Send. Nothing is ever sent.
+func (c *Client) checkDraftRecipients(ctx context.Context, addrs []string, allowNew bool) (string, error) {
+	if !allowNew {
+		return "", c.checkRecipients(ctx, addrs)
+	}
+	if err := c.allowed(ctx); err != nil {
+		return "", err
+	}
+	allowed := c.allowFileAddresses()
+	if raw, err := c.runScript(ctx, buildOwnAddressesScript()); err == nil {
+		for _, a := range strings.Split(raw, RecordSep) {
+			allowed[strings.ToLower(strings.TrimSpace(a))] = true
+		}
+	} else if IsGateError(err) {
+		return "", err
+	}
+	var fresh, unchecked []string
+	seen := map[string]bool{}
+	for _, addr := range addrs {
+		a := strings.ToLower(strings.TrimSpace(addr))
+		if allowed[a] || seen[a] {
+			continue
+		}
+		seen[a] = true
+		known, failed := false, false
+		if c.recipients != nil {
+			ok, err := c.recipients.KnownRecipient(ctx, a)
+			if err != nil && c.logger != nil {
+				c.logger.Warn("recipient check failed", slog.String("error", err.Error()))
+			}
+			known, failed = ok && err == nil, err != nil
+		} else if c.HasIndex() {
+			ok, err := c.knownRecipientViaIndex(ctx, a)
+			if err != nil && c.logger != nil {
+				c.logger.Warn("broker recipient check failed", slog.String("error", err.Error()))
+			}
+			known, failed = ok && err == nil, err != nil
+		}
+		switch {
+		case known:
+		case failed:
+			unchecked = append(unchecked, strings.TrimSpace(addr))
+		default:
+			fresh = append(fresh, strings.TrimSpace(addr))
+		}
+	}
+	return newRecipientWarning(fresh, unchecked), nil
+}
+
+// newRecipientWarning is the sentence the draft tools return when an address
+// is new to the user, or could not be checked. "" when every address is
+// known.
+func newRecipientWarning(fresh, unchecked []string) string {
+	var parts []string
+	switch len(fresh) {
+	case 0:
+	case 1:
+		parts = append(parts, "New recipient: the user has never written to "+fresh[0]+".")
+	default:
+		parts = append(parts, "New recipients: the user has never written to "+strings.Join(fresh, ", ")+".")
+	}
+	if len(unchecked) > 0 {
+		parts = append(parts, "Could not check whether the user has written to "+strings.Join(unchecked, ", ")+" before: treat it as new.")
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " ") + " Tell the user, and ask them to check the To and Cc fields in Apple Mail before pressing Send."
 }
 
 // Searcher is the fast search engine. The client falls back to Mail's
@@ -158,6 +303,18 @@ type Searcher interface {
 func (c *Client) UseIndex(s Searcher, indexOnly bool) {
 	c.index = s
 	c.indexOnly = indexOnly
+}
+
+// IndexMailboxes lists every mailbox the index knows, with its account and
+// its whole path. It needs the XCOM Broker: a batch must see the same folder
+// names a search is scoped with.
+func (c *Client) IndexMailboxes(ctx context.Context) ([]Mailbox, error) {
+	if m, ok := c.index.(interface {
+		Mailboxes(context.Context) ([]Mailbox, error)
+	}); ok {
+		return m.Mailboxes(ctx)
+	}
+	return nil, errors.New("the mail index cannot list its folders here")
 }
 
 // AccountIDs maps Mail's account ids to account names, cached after the first
@@ -188,7 +345,7 @@ type API interface {
 	ListMailboxes(ctx context.Context, account string) ([]Mailbox, error)
 	SearchMessages(ctx context.Context, q SearchQuery) (SearchResult, error)
 	GetMessage(ctx context.Context, messageID string, includeBody bool) (Message, error)
-	CreateDraft(ctx context.Context, input ComposeInput) (string, error)
+	CreateDraft(ctx context.Context, input ComposeInput) (DraftResult, error)
 	ReplyDraft(ctx context.Context, input ReplyInput) (ReplyResult, error)
 	MoveMessage(ctx context.Context, messageID, targetMailbox string) error
 	GetUnreadCount(ctx context.Context, account string) (UnreadCounts, error)
@@ -197,6 +354,8 @@ type API interface {
 	Remember(ctx context.Context, text string) (Rule, error)
 	Forget(number int) error
 	SampleSentMail(ctx context.Context, page int) ([]SentSample, error)
+	ReadAttachment(ctx context.Context, messageID string, number, start int) (AttachmentText, error)
+	SaveAttachment(ctx context.Context, messageID string, number int) (SavedAttachment, error)
 }
 
 func NewClient(runner ScriptRunner, logger *slog.Logger) *Client {
@@ -206,7 +365,9 @@ func NewClient(runner ScriptRunner, logger *slog.Logger) *Client {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Client{runner: runner, logger: logger, waitBudget: mailWaitBudget, sleep: sleepContext}
+	c := &Client{runner: runner, logger: logger, waitBudget: mailWaitBudget, sleep: sleepContext, commands: execCommandRunner{}}
+	c.quarantine = c.quarantineWithXattr
+	return c
 }
 
 func (c *Client) ListAccounts(ctx context.Context) ([]Account, error) {
@@ -268,14 +429,25 @@ func (c *Client) SearchMessages(ctx context.Context, q SearchQuery) (SearchResul
 	fallback := false
 	if c.index != nil {
 		res, err := c.index.Search(ctx, q)
-		if err == nil {
+		switch {
+		case err == nil:
 			return res, nil
-		}
-		if errors.Is(err, ErrBadSearch) || c.indexOnly {
+		case errors.Is(err, ErrNoFastEngine):
+			// The XCOM Broker did not help and there is no index: the same
+			// as having no fast engine at all.
+		case errors.Is(err, ErrBadSearch) || errors.Is(err, ErrTooManyCopies) || c.indexOnly:
 			return SearchResult{}, err
+		case errors.As(err, new(errBrokerStands)):
+			// The XCOM Broker said no (the switch is off, the budget is
+			// spent, ...). Mail's scripting must not answer in its place.
+			return SearchResult{}, err
+		default:
+			c.logger.Warn("index search failed, using Mail scripting", slog.String("error", err.Error()))
+			fallback = true
 		}
-		c.logger.Warn("index search failed, using Mail scripting", slog.String("error", err.Error()))
-		fallback = true
+	}
+	if q.NeedsIndex() {
+		return SearchResult{}, ErrNeedsIndex
 	}
 
 	var res SearchResult
@@ -303,6 +475,11 @@ func (c *Client) searchEveryAccountViaMail(ctx context.Context, q SearchQuery) (
 		one := q
 		one.Account = a.Name
 		res, err := c.searchViaMail(ctx, one)
+		if IsGateError(err) {
+			// The XCOM gate said no: that is the answer, never an
+			// empty result for one account.
+			return SearchResult{}, err
+		}
 		if err != nil {
 			c.logger.Warn("account search failed", slog.String("account", a.Name), slog.String("error", err.Error()))
 			all.Truncated = true
@@ -385,7 +562,26 @@ func parseSearchResult(raw string) SearchResult {
 	return res
 }
 
+// GetMessage reads one message. The body is cut at maxBodyRunes so a chat
+// host's output limit cannot swallow the note saying so.
 func (c *Client) GetMessage(ctx context.Context, messageID string, includeBody bool) (Message, error) {
+	return c.getMessage(ctx, messageID, includeBody, true, true)
+}
+
+// GetMessageUncut reads one message with its whole body, for the CLI.
+func (c *Client) GetMessageUncut(ctx context.Context, messageID string, includeBody bool) (Message, error) {
+	return c.getMessage(ctx, messageID, includeBody, false, true)
+}
+
+// GetMessageUncutViaMail reads one message through Mail's scripting only, never
+// XCOM Broker, with its whole body. Its attachment numbers are Mail's own, the
+// ones read_attachment and save_attachment use. It stays behind the XCOM gate
+// like every script.
+func (c *Client) GetMessageUncutViaMail(ctx context.Context, messageID string, includeBody bool) (Message, error) {
+	return c.getMessage(ctx, messageID, includeBody, false, false)
+}
+
+func (c *Client) getMessage(ctx context.Context, messageID string, includeBody, cutBody, tryBroker bool) (Message, error) {
 	if strings.TrimSpace(messageID) == "" {
 		return Message{}, errors.New("message_id is required")
 	}
@@ -394,52 +590,324 @@ func (c *Client) GetMessage(ctx context.Context, messageID string, includeBody b
 		return Message{}, err
 	}
 
+	// XCOM Broker first, when the index engine can ask it. What the broker
+	// says stands unless it is one of the few answers on brokerMayFallBack:
+	// no script runs after any other error.
+	if r, ok := c.index.(interface {
+		Message(ctx context.Context, numericID string, includeBody bool) (Message, error)
+	}); ok && tryBroker {
+		msg, err := r.Message(ctx, numericPart(messageID), includeBody)
+		if err == nil {
+			c.mailAttachmentNumbers(ctx, &msg)
+			if cutBody {
+				msg.Body, msg.BodyCut = capBody(msg.Body)
+			}
+			return msg, nil
+		}
+		var stands errBrokerStands
+		if errors.As(err, &stands) || !brokerMayFallBack(err) {
+			if !errors.As(err, &stands) {
+				err = errBrokerStands{err}
+			}
+			return Message{}, err
+		}
+		if c.logger != nil {
+			c.logger.Info("XCOM Broker could not give the email, reading it through Mail", slog.String("error", err.Error()))
+		}
+	}
+
 	raw, err := c.runScript(ctx, buildGetMessageScript(ref.NumericID, ref.Account, ref.Mailbox, includeBody))
 	if err != nil {
 		return Message{}, err
 	}
 	parts := strings.Split(raw, FieldSep)
-	if len(parts) != 10 {
+	if len(parts) != 12 {
 		return Message{}, fmt.Errorf("unexpected get_message payload format")
 	}
 	messageOutID := parts[0]
 	if strings.TrimSpace(ref.Account) != "" {
 		messageOutID = encodeMessageRef(ref.Account, parts[7], parts[0])
 	}
-	body, cut := capBody(parts[6])
+	body, cut := parts[6], false
+	if cutBody {
+		body, cut = capBody(body)
+	}
 	return Message{
-		BodyCut:    cut,
-		ID:         messageOutID,
-		Subject:    parts[1],
-		Sender:     parts[2],
-		Recipients: splitNonEmpty(parts[3], ListSep),
-		CC:         splitNonEmpty(parts[4], ListSep),
-		Date:       parseMailDate(parts[5]),
-		Body:       body,
-		Mailbox:    parts[7],
-		Read:       parseBool(parts[8]),
-		Flagged:    parseBool(parts[9]),
+		BodyCut:         cut,
+		ID:              messageOutID,
+		Subject:         parts[1],
+		Sender:          parts[2],
+		Recipients:      splitNonEmpty(parts[3], ListSep),
+		CC:              splitNonEmpty(parts[4], ListSep),
+		Date:            parseMailDate(parts[5]),
+		Body:            body,
+		Mailbox:         parts[7],
+		Read:            parseBool(parts[8]),
+		Flagged:         parseBool(parts[9]),
+		Attachments:     parseAttachmentList(parts[10]),
+		MessageIDHeader: strings.Trim(strings.TrimSpace(parts[11]), "<>"),
 	}, nil
 }
 
-func (c *Client) CreateDraft(ctx context.Context, input ComposeInput) (string, error) {
+// mailAttachmentNumbers puts Mail's own attachment list in place of the list
+// read from the email's source. The attachment commands (and read_attachment
+// and save_attachment) count attachments as Mail does, and the email's own
+// order can differ, so a number shown to the caller must be Mail's.
+//
+// An email with no attachment costs nothing here. When Mail cannot be asked (a
+// background job that may not drive Mail, or the XCOM gate says no), the
+// names stay, every number is 0 and AttachmentsIncomplete is set: the
+// attachments can be named but not fetched by number from here.
+func (c *Client) mailAttachmentNumbers(ctx context.Context, msg *Message) {
+	if len(msg.Attachments) == 0 && !msg.AttachmentsIncomplete {
+		return
+	}
+	viaMail, err := c.getMessage(ctx, msg.ID, false, false, false)
+	if err == nil {
+		msg.Attachments = viaMail.Attachments
+		msg.AttachmentsIncomplete = false
+		return
+	}
+	if c.logger != nil {
+		c.logger.Info("Mail could not list the attachments, giving their names only", slog.String("error", err.Error()))
+	}
+	for i := range msg.Attachments {
+		msg.Attachments[i].Number = 0
+	}
+	msg.AttachmentsIncomplete = true
+}
+
+// MessageLink is a message:// link that opens the email in Apple Mail.
+func MessageLink(messageIDHeader string) string {
+	id := strings.Trim(strings.TrimSpace(messageIDHeader), "<>")
+	if id == "" {
+		return ""
+	}
+	const keep = "-._~@!$&'()*+,;=:/"
+	var b strings.Builder
+	b.WriteString("message://%3C")
+	for i := 0; i < len(id); i++ {
+		ch := id[i]
+		if ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || strings.IndexByte(keep, ch) >= 0 {
+			b.WriteByte(ch)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", ch)
+		}
+	}
+	b.WriteString("%3E")
+	return b.String()
+}
+
+// ErrNeedsIndex is returned for a search the slow Mail engine cannot answer.
+var ErrNeedsIndex = errors.New("needs_index: this search needs the fast mail index, which is not available right now. Run `apple-mail doctor` to see why")
+
+// HasIndex says whether the fast index engine is set up.
+func (c *Client) HasIndex() bool {
+	if c.index == nil {
+		return false
+	}
+	if a, ok := c.index.(interface{ Available() bool }); ok {
+		return a.Available() // the XCOM Broker wrapper: only if something is behind it
+	}
+	return true
+}
+
+// Ref turns a bare numeric id into a full reference through the index, so
+// Mail is asked in the right mailbox. Full references pass through.
+func (c *Client) Ref(ctx context.Context, id string) (string, error) {
+	id = strings.TrimSpace(id)
+	if strings.HasPrefix(id, messageRefPrefix) {
+		return id, nil
+	}
+	if r, ok := c.index.(interface {
+		Ref(context.Context, string) (string, error)
+	}); ok {
+		return r.Ref(ctx, id)
+	}
+	return id, nil
+}
+
+// Thread lists the messages of id's conversation, oldest first.
+func (c *Client) Thread(ctx context.Context, id string) (SearchResult, error) {
+	t, ok := c.index.(interface {
+		Thread(context.Context, string) (SearchResult, error)
+	})
+	if !ok {
+		return SearchResult{}, ErrNeedsIndex
+	}
+	return t.Thread(ctx, numericPart(id))
+}
+
+// numericPart takes the number from a full reference or a bare id.
+func numericPart(id string) string {
+	id = strings.TrimSpace(id)
+	if i := strings.LastIndex(id, ":"); i >= 0 && strings.HasPrefix(id, messageRefPrefix) {
+		return id[i+1:]
+	}
+	return id
+}
+
+// collectSourceAttachments saves every attachment of sourceMessageID into the
+// default save folder (Downloads) and appends its path to given, deduplicating
+// by path.
+func (c *Client) collectSourceAttachments(ctx context.Context, sourceMessageID string, given []string) ([]string, error) {
+	src := strings.TrimSpace(sourceMessageID)
+	if src == "" {
+		return given, nil
+	}
+	msg, err := c.GetMessageUncutViaMail(ctx, src, false)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(given)+len(msg.Attachments))
+	seen := map[string]bool{}
+	for _, p := range given {
+		out = append(out, p)
+		seen[p] = true
+	}
+	for _, att := range msg.Attachments {
+		if att.Number < 1 {
+			continue
+		}
+		saved, err := c.SaveAttachment(ctx, src, att.Number)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[saved.Path] {
+			seen[saved.Path] = true
+			out = append(out, saved.Path)
+		}
+	}
+	return out, nil
+}
+
+// CreateDraft saves a new email unsent in Drafts. With files (input.Attachments)
+// it checks each one first (see attach.go) and then asks Mail what the saved
+// draft holds. If Mail does not hold every file the draft still exists: the
+// result is filled and the error is a *DraftFilesError.
+func (c *Client) CreateDraft(ctx context.Context, input ComposeInput) (DraftResult, error) {
 	input.Subject = CleanDraftText(input.Subject)
 	input.Body = CleanDraftText(input.Body)
 	if err := validateComposeInput(input); err != nil {
-		return "", err
+		return DraftResult{}, err
 	}
-	if err := c.checkRecipients(ctx, append(append([]string{}, input.To...), input.CC...)); err != nil {
-		return "", err
+	warning, err := c.checkDraftRecipients(ctx, append(append([]string{}, input.To...), input.CC...), input.AllowNewRecipients)
+	if err != nil {
+		return DraftResult{}, err
 	}
-	id, err := c.runScriptOnce(ctx, buildDraftScript(input))
+	paths, err := c.collectSourceAttachments(ctx, input.CopyAttachmentsFromMessageID, input.Attachments)
+	if err != nil {
+		return DraftResult{}, err
+	}
+	input.Attachments = paths
+	return c.createDraftInternal(ctx, "create_draft", input, warning)
+}
+
+func (c *Client) createDraftInternal(ctx context.Context, auditAction string, input ComposeInput, warning string) (DraftResult, error) {
+	plan, err := c.prepareAttachments(ctx, input.Attachments)
+	if err != nil {
+		return DraftResult{}, err
+	}
+	fields := map[string]any{"to": input.To, "cc": input.CC}
+	if plan == nil {
+		id, err := c.runScriptOnce(ctx, buildDraftScriptWith(input, nil))
+		if err != nil {
+			if errors.Is(err, ErrMailUnsure) {
+				c.audit(auditAction+"_unsure", fields)
+			}
+			return DraftResult{}, err
+		}
+		c.audit(auditAction, fields)
+		return DraftResult{ID: id, Warning: warning}, nil
+	}
+	fields["files"] = auditFiles(plan)
+	raw, err := c.runScriptOnce(withMinScriptTimeout(ctx, draftScriptTimeout), buildDraftScriptWith(input, plan))
 	if err != nil {
 		if errors.Is(err, ErrMailUnsure) {
-			c.audit("create_draft_unsure", map[string]any{"to": input.To, "cc": input.CC})
+			c.audit(auditAction+"_unsure", fields)
 		}
-		return "", err
+		return DraftResult{}, err
 	}
-	c.audit("create_draft", map[string]any{"to": input.To, "cc": input.CC})
-	return id, nil
+	f := strings.SplitN(raw, FieldSep, 3)
+	if len(f) != 3 {
+		c.audit(auditAction, fields)
+		return DraftResult{}, errors.New("The draft was saved, but Mail's answer could not be read, so its files could not be checked. Open the draft in Mail, check the files and add any that are missing by hand, or delete the draft.")
+	}
+	res, err := draftOutcome(plan, f[0], f[1], f[2])
+	res.Warning = warning
+	fields["files_confirmed"] = err == nil
+	c.audit(auditAction, fields)
+	return res, err
+}
+
+// ForwardDraft creates an unsent forward draft in Apple Mail with the original
+// message quoted below the optional intro body, and (by default) carries all
+// attachments from the original message onto the forward draft.
+func (c *Client) ForwardDraft(ctx context.Context, input ForwardInput) (DraftResult, error) {
+	if _, err := decodeMessageRef(input.MessageID); err != nil {
+		return DraftResult{}, err
+	}
+	if len(input.To) == 0 {
+		return DraftResult{}, errors.New("to is required")
+	}
+	for _, addr := range append(append([]string{}, input.To...), input.CC...) {
+		if strings.TrimSpace(addr) == "" {
+			return DraftResult{}, errors.New("email addresses cannot be empty")
+		}
+		if hasControlChars(addr) {
+			return DraftResult{}, fmt.Errorf("invalid email address %q: contains control characters", addr)
+		}
+		if !emailRegex.MatchString(addr) {
+			return DraftResult{}, fmt.Errorf("invalid email address %q", addr)
+		}
+	}
+	if hasControlChars(input.Body) {
+		return DraftResult{}, errors.New("body contains control characters")
+	}
+	warning, err := c.checkDraftRecipients(ctx, append(append([]string{}, input.To...), input.CC...), input.AllowNewRecipients)
+	if err != nil {
+		return DraftResult{}, err
+	}
+	orig, err := c.GetMessageUncutViaMail(ctx, input.MessageID, true)
+	if err != nil {
+		return DraftResult{}, err
+	}
+	subj := strings.TrimSpace(orig.Subject)
+	if subj == "" {
+		subj = "Fwd:"
+	} else if !strings.HasPrefix(strings.ToLower(subj), "fwd:") && !strings.HasPrefix(strings.ToLower(subj), "fw:") {
+		subj = "Fwd: " + subj
+	}
+	dateStr := ""
+	if !orig.Date.IsZero() {
+		dateStr = orig.Date.Format("2006-01-02 15:04")
+	}
+	headerBlock := fmt.Sprintf("---------- Forwarded message ----------\nFrom: %s\nDate: %s\nSubject: %s\nTo: %s\n\n%s",
+		orig.Sender, dateStr, orig.Subject, strings.Join(orig.Recipients, ", "), orig.Body)
+	intro := strings.TrimSpace(CleanDraftText(input.Body))
+	fullBody := headerBlock
+	if intro != "" {
+		fullBody = intro + "\n\n" + headerBlock
+	}
+	paths := input.Attachments
+	includeAtt := true
+	if input.IncludeAttachments != nil {
+		includeAtt = *input.IncludeAttachments
+	}
+	if includeAtt && len(orig.Attachments) > 0 {
+		paths, err = c.collectSourceAttachments(ctx, input.MessageID, paths)
+		if err != nil {
+			return DraftResult{}, err
+		}
+	}
+	return c.createDraftInternal(ctx, "forward_draft", ComposeInput{
+		To:          input.To,
+		CC:          input.CC,
+		Subject:     CleanDraftText(subj),
+		Body:        CleanDraftText(fullBody),
+		Account:     input.Account,
+		Attachments: paths,
+	}, warning)
 }
 
 // ReplyDraft saves a quoted reply inside the message's thread, unsent, in
@@ -458,6 +926,14 @@ func (c *Client) ReplyDraft(ctx context.Context, input ReplyInput) (ReplyResult,
 	if hasControlChars(input.Body) {
 		return ReplyResult{}, errors.New("body contains control characters")
 	}
+	paths, err := c.collectSourceAttachments(ctx, input.CopyAttachmentsFromMessageID, input.Attachments)
+	if err != nil {
+		return ReplyResult{}, err
+	}
+	plan, err := c.prepareAttachments(ctx, paths)
+	if err != nil {
+		return ReplyResult{}, err
+	}
 	raw, err := c.runScript(ctx, buildReplyTargetScript(ref.NumericID, ref.Account, ref.Mailbox))
 	if err != nil {
 		return ReplyResult{}, err
@@ -468,14 +944,35 @@ func (c *Client) ReplyDraft(ctx context.Context, input ReplyInput) (ReplyResult,
 	}
 	sender, replyTo := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
 
-	raw, err = c.runScriptOnce(ctx, buildReplyDraftScript(ref.NumericID, ref.Account, ref.Mailbox, CleanDraftText(input.Body)))
+	auditFields := map[string]any{"message": ref.NumericID, "mailbox": ref.Mailbox, "sender": sender}
+	runCtx := ctx
+	if plan != nil {
+		runCtx = withMinScriptTimeout(ctx, draftScriptTimeout)
+		auditFields["files"] = auditFiles(plan)
+	}
+	raw, err = c.runScriptOnce(runCtx, buildReplyDraftScriptWith(ref.NumericID, ref.Account, ref.Mailbox, CleanDraftText(input.Body), plan))
 	if err != nil {
 		if errors.Is(err, ErrMailUnsure) {
-			c.audit("reply_draft_unsure", map[string]any{"message": ref.NumericID, "mailbox": ref.Mailbox, "sender": sender})
+			c.audit("reply_draft_unsure", auditFields)
 		}
 		return ReplyResult{}, err
 	}
-	res := ReplyResult{Recipients: splitNonEmpty(raw, ListSep), Sender: sender}
+	var filesErr error
+	var held []DraftFile
+	if plan != nil {
+		f := strings.SplitN(raw, FieldSep, 4)
+		if len(f) != 4 {
+			auditFields["to"] = []string(nil)
+			c.audit("reply_draft", auditFields)
+			return ReplyResult{Sender: sender}, errors.New("The draft was saved, but Mail's answer could not be read, so its files could not be checked. Open the draft in Mail, check the files and add any that are missing by hand, or delete the draft.")
+		}
+		raw = f[0]
+		var res DraftResult
+		res, filesErr = draftOutcome(plan, f[1], f[2], f[3])
+		held = res.Attached
+		auditFields["files_confirmed"] = filesErr == nil
+	}
+	res := ReplyResult{Recipients: splitNonEmpty(raw, ListSep), Sender: sender, Attached: held}
 	switch {
 	case len(res.Recipients) == 0:
 		res.Warning = "Mail did not report a recipient. Tell the user to check the To field before sending."
@@ -489,8 +986,9 @@ func (c *Client) ReplyDraft(ctx context.Context, input ReplyInput) (ReplyResult,
 	if res.Warning == "" && replyTo != "" && !sameOrganisation(sender, replyTo) {
 		res.Warning = fmt.Sprintf("The draft goes to the sender, %s, but this email asks for replies to go to %s. Tell the user both addresses. This is common in mailing lists and also in scams. If the second address is right the user can change the To field in Apple Mail before sending.", sender, replyTo)
 	}
-	c.audit("reply_draft", map[string]any{"message": ref.NumericID, "mailbox": ref.Mailbox, "to": res.Recipients, "sender": sender})
-	return res, nil
+	auditFields["to"] = res.Recipients
+	c.audit("reply_draft", auditFields)
+	return res, filesErr
 }
 
 // MoveMessage files one message into another mailbox of its own account.
@@ -520,6 +1018,41 @@ func (c *Client) MoveMessage(ctx context.Context, messageID, targetMailbox strin
 	return nil
 }
 
+// MarkMessage marks one message read or unread in Apple Mail.
+func (c *Client) MarkMessage(ctx context.Context, messageID string, read bool) error {
+	ref, err := decodeMessageRef(messageID)
+	if err != nil {
+		return err
+	}
+	if _, err = c.runScriptOnce(ctx, buildMarkMessageScript(ref.NumericID, ref.Account, ref.Mailbox, read)); err != nil {
+		if errors.Is(err, ErrMailUnsure) {
+			c.audit("mark_message_unsure", map[string]any{"message": ref.NumericID, "mailbox": ref.Mailbox, "read": read})
+		}
+		return err
+	}
+	c.audit("mark_message", map[string]any{"message": ref.NumericID, "mailbox": ref.Mailbox, "read": read})
+	return nil
+}
+
+// CopyToClipboard writes plain text into the macOS pasteboard via /usr/bin/pbcopy.
+func (c *Client) CopyToClipboard(ctx context.Context, text string) error {
+	if err := c.allowed(ctx); err != nil {
+		return err
+	}
+	cleaned := CleanDraftText(text)
+	if strings.TrimSpace(cleaned) == "" {
+		return errors.New("text is required")
+	}
+	if hasControlChars(cleaned) {
+		return errors.New("text contains control characters")
+	}
+	if _, err := c.commands.Run(ctx, []byte(cleaned), "/usr/bin/pbcopy"); err != nil {
+		return fmt.Errorf("could not copy to clipboard: %w", err)
+	}
+	c.audit("copy_to_clipboard", map[string]any{"characters": len([]rune(cleaned))})
+	return nil
+}
+
 // protectedMailboxWords are lower-case fragments of trash, junk and
 // deleted-items mailbox names in the languages the product serves
 // (English, French, Slovak, German, Portuguese). A match anywhere in the
@@ -544,10 +1077,10 @@ var draftAndOutboxNames = map[string]bool{
 	"koncept": true, "koncepty": true, "rozpisane": true, "rozpisane spravy": true,
 	"entwurf": true, "entwurfe": true,
 	"rascunho": true, "rascunhos": true,
-	"outbox": true,
+	"outbox":        true,
 	"boite d'envoi": true, "boite denvoi": true, "boite d’envoi": true,
 	"na odoslanie": true, "odosielane": true,
-	"postausgang": true,
+	"postausgang":    true,
 	"caixa de saida": true, "a enviar": true,
 }
 
@@ -755,7 +1288,7 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func isTimeoutErr(err error) bool {
-	if err == nil {
+	if err == nil || IsGateError(err) {
 		return false
 	}
 	text := strings.ToLower(err.Error())

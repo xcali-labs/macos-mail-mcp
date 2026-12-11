@@ -27,4 +27,7 @@ curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_DIR}/SHA256SUMS"
 )
 
 install -m 0755 "${TMP_DIR}/${ASSET}" "${BIN_PATH}"
-echo "Installed ${BIN_PATH}"
+# The same binary is the CLI when called as apple-mail.
+ln -sf "${BIN_PATH}" "${BIN_DIR}/apple-mail"
+echo "Installed ${BIN_PATH} and the CLI ${BIN_DIR}/apple-mail"
+echo "Next: run 'apple-mail doctor' to check permissions and speed."

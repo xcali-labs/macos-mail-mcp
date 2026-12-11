@@ -1,10 +1,13 @@
 package mail
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -44,6 +47,42 @@ func quoteAS(s string) string {
 	return b.String()
 }
 
+// quoteASPath quotes a file path for AppleScript and never changes it: the
+// path that was checked is, byte for byte, the path Mail gets. It refuses a
+// path that is not valid UTF-8 or holds a control character (C0 including tab,
+// CR and LF, DEL, C1 including U+0085) or U+2028 or U+2029. quoteAS would drop
+// such a character, so a folder named "\x01.." would become ".." in what Mail
+// is handed. Only \ and " are escaped.
+func quoteASPath(path string) (string, error) {
+	if !utf8.ValidString(path) {
+		return "", errors.New("the path is not valid text")
+	}
+	var b strings.Builder
+	b.Grow(len(path) + 2)
+	b.WriteByte('"')
+	for _, r := range path {
+		if pathRuneRefused(r) {
+			return "", fmt.Errorf("the path has the character %U in it", r)
+		}
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String(), nil
+}
+
+// pathRuneRefused is a character no attached path may hold anywhere: a control
+// character, or a line or paragraph separator.
+func pathRuneRefused(r rune) bool {
+	return unicode.IsControl(r) || r == 0x2028 || r == 0x2029
+}
+
 func quoteASMultiline(s string) string {
 	normalized := strings.ReplaceAll(s, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
@@ -63,8 +102,23 @@ func asPrelude() string {
 set fieldSep to (character id 31)
 set recordSep to (character id 30)
 set listSep to (character id 29)
+set subSep to (character id 28)
 `) + "\n"
 }
+
+// asCleanHandler is a top-level handler that removes the four separator
+// characters from text an outsider controls (an attachment name), so a
+// crafted name cannot split a record. Call it with "my clean(t)".
+const asCleanHandler = `on clean(t)
+	set oldDelims to AppleScript's text item delimiters
+	set AppleScript's text item delimiters to {character id 28, character id 29, character id 30, character id 31}
+	set parts to text items of t
+	set AppleScript's text item delimiters to ""
+	set t to parts as text
+	set AppleScript's text item delimiters to oldDelims
+	return t
+end clean
+`
 
 // findMessageBlock locates one message by numeric id, using Mail's direct
 // by-id reference: a "whose id is" query scans the mailbox and takes minutes in
@@ -456,7 +510,7 @@ func buildGetMessageScript(messageID, account, mailbox string, includeBody bool)
 	if includeBody {
 		includeBodyValue = "true"
 	}
-	return asPrelude() + asDateHandlers + fmt.Sprintf(strings.TrimSpace(`
+	return asPrelude() + asDateHandlers + asCleanHandler + fmt.Sprintf(strings.TrimSpace(`
 set messageIDText to %s
 set messageIDNum to (messageIDText as integer)
 set includeBody to %s
@@ -490,6 +544,31 @@ tell application "Mail"
 			set msgBody to ""
 		end try
 	end if
+	set msgHeaderID to ""
+	try
+		set msgHeaderID to (message id of msg) as text
+	end try
+	set attRows to ""
+	try
+		set attList to every mail attachment of msg
+		repeat with i from 1 to (count of attList)
+			set att to item i of attList
+			set attName to ""
+			try
+				set attName to (name of att as text)
+			end try
+			set attType to ""
+			try
+				set attType to (MIME type of att as text)
+			end try
+			set attSize to ""
+			try
+				set attSize to ((file size of att) as text)
+			end try
+			if i > 1 then set attRows to attRows & listSep
+			set attRows to attRows & (i as text) & subSep & (my clean(attName)) & subSep & (my clean(attType)) & subSep & attSize
+		end repeat
+	end try
 end tell
 if (count of recipList) is 0 then
 	set recips to ""
@@ -509,14 +588,68 @@ else
 		set ccRecips to ccRecips & (item i of ccList as text)
 	end repeat
 end if
-set row to msgID & fieldSep & msgSubject & fieldSep & msgSender & fieldSep & recips & fieldSep & ccRecips & fieldSep & msgUnixDate & fieldSep & msgBody & fieldSep & msgMailbox & fieldSep & msgRead & fieldSep & msgFlagged
+set row to msgID & fieldSep & msgSubject & fieldSep & msgSender & fieldSep & recips & fieldSep & ccRecips & fieldSep & msgUnixDate & fieldSep & msgBody & fieldSep & msgMailbox & fieldSep & msgRead & fieldSep & msgFlagged & fieldSep & attRows & fieldSep & (my clean(msgHeaderID))
 return row
 `), quoteAS(messageID), includeBodyValue, quoteAS(account), quoteAS(mailbox))
+}
+
+// buildAttachmentScript reads one attachment's details from Mail's own list,
+// and the message's raw source, which holds the attachment's bytes. It
+// changes nothing and writes no file. The source comes last because it can
+// contain any character. sameBefore counts earlier attachments with the same
+// name, so the right one of several "image001.png" is picked.
+func buildAttachmentScript(messageID, account, mailbox string, number int) string {
+	return asPrelude() + asCleanHandler + fmt.Sprintf(strings.TrimSpace(`
+set messageIDText to %s
+set messageIDNum to (messageIDText as integer)
+set accountName to %s
+set mailboxName to %s
+set attNumber to %d
+
+tell application "Mail"
+`+findMessageBlock+`	set attList to every mail attachment of msg
+	set attCount to count of attList
+	if attNumber > attCount then
+		error "attachment_not_found:" & (attCount as text)
+	end if
+	set att to item attNumber of attList
+	set attName to ""
+	try
+		set attName to (name of att as text)
+	end try
+	set attType to ""
+	try
+		set attType to (MIME type of att as text)
+	end try
+	set attDownloaded to "true"
+	try
+		set attDownloaded to ((downloaded of att) as text)
+	end try
+	set sameBefore to 0
+	repeat with i from 1 to (attNumber - 1)
+		try
+			if (name of (item i of attList) as text) is attName then set sameBefore to sameBefore + 1
+		end try
+	end repeat
+	set msgSource to ""
+	try
+		set msgSource to (source of msg as text)
+	end try
+end tell
+return (attCount as text) & fieldSep & (my clean(attName)) & fieldSep & (my clean(attType)) & fieldSep & attDownloaded & fieldSep & (sameBefore as text) & fieldSep & msgSource
+`), quoteAS(messageID), quoteAS(account), quoteAS(mailbox), number)
 }
 
 // buildDraftScript creates a new outgoing message and saves it unsent in
 // Drafts. This fork has no send path: the person presses Send in Mail.
 func buildDraftScript(input ComposeInput) string {
+	return buildDraftScriptWith(input, nil)
+}
+
+// buildDraftScriptWith is buildDraftScript with files on the draft. With no
+// plan the script is the one this fork has always made. With a plan it also
+// looks the saved draft up in Drafts and gives back the files Mail holds.
+func buildDraftScriptWith(input ComposeInput, plan *attachPlan) string {
 	toList := makeAppleScriptAddressLoop("to recipients", input.To)
 	ccList := makeAppleScriptAddressLoop("cc recipients", input.CC)
 
@@ -536,7 +669,8 @@ func buildDraftScript(input ComposeInput) string {
 		senderProp = ", sender:senderAddress"
 	}
 
-	return asPrelude() + fmt.Sprintf(strings.TrimSpace(`
+	if plan == nil {
+		return asPrelude() + fmt.Sprintf(strings.TrimSpace(`
 set subjectText to %s
 set contentText to %s
 
@@ -550,6 +684,148 @@ tell application "Mail"%s
 	return (id of newMessage as text)
 end tell
 `), quoteAS(input.Subject), quoteASMultiline(input.Body), accountSnippet, senderProp, toList, ccList)
+	}
+
+	return asPrelude() + asCleanHandler + asDraftHandlers + fmt.Sprintf(strings.TrimSpace(`
+set subjectText to %s
+set contentText to %s
+set beforeIDs to my draftIDs(subjectText)
+
+tell application "Mail"%s
+	set newMessage to make new outgoing message with properties {visible:false, subject:subjectText, content:contentText%s}
+	tell newMessage
+%s
+%s
+%s
+	end tell
+	delay %d
+end tell
+%s
+return statusText & fieldSep & found
+`), quoteAS(input.Subject), quoteASMultiline(input.Body), accountSnippet, senderProp, toList, ccList,
+		attachLines(plan), plan.delaySeconds(), draftSaveLoop("newMessage", len(plan.files)))
+}
+
+// attachLines is one "make new attachment" line per file. It writes the path
+// as it was stored at the check (plannedFile.Quoted, made by quoteASPath) and
+// quotes nothing itself, so no path reaches Mail that did not go through
+// quoteASPath. A file with no stored path gets an empty one, which Mail
+// refuses.
+func attachLines(plan *attachPlan) string {
+	var b strings.Builder
+	for i, f := range plan.files {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		quoted := f.Quoted
+		if quoted == "" {
+			quoted = `""`
+		}
+		b.WriteString("\t\tmake new attachment with properties {file name:(POSIX file ")
+		b.WriteString(quoted)
+		b.WriteString(")} at after the last paragraph")
+	}
+	return b.String()
+}
+
+// asDraftHandlers are the handlers a draft with files uses. draftIDs lists the
+// drafts with a subject; findDraft looks for one that was not there before and
+// holds at least wantCount files, for up to waitSeconds; seenDraft gives the
+// files of a new draft whatever it holds. Rows are "name US size GS", and a
+// result is "draft id US rows" or "". A handler cannot see the script's own
+// variables, so the separators are made again here. The names go through
+// clean(), so a name cannot split a row.
+const asDraftHandlers = `on draftIDs(subjectText)
+	tell application "Mail"
+		try
+			if subjectText is "" then return (id of every message of drafts mailbox)
+			return (id of every message of drafts mailbox whose subject is subjectText)
+		on error
+			return {}
+		end try
+	end tell
+end draftIDs
+
+on rowsOf(d)
+	set subSep to (character id 28)
+	set listSep to (character id 29)
+	set rowText to ""
+	tell application "Mail"
+		repeat with a in (mail attachments of d)
+			set sz to "-1"
+			try
+				set sz to (file size of a) as text
+			end try
+			set nm to ""
+			try
+				set nm to (name of a as text)
+			end try
+			set rowText to rowText & (my clean(nm)) & subSep & sz & listSep
+		end repeat
+	end tell
+	return rowText
+end rowsOf
+
+on findDraft(subjectText, beforeIDs, wantCount, waitSeconds)
+	repeat waitSeconds times
+		tell application "Mail"
+			try
+				set ds to (every message of drafts mailbox whose subject is subjectText)
+				repeat with d in ds
+					if beforeIDs does not contain (id of d) then
+						if (count of mail attachments of d) >= wantCount then
+							return ((id of d) as text) & (character id 31) & (my rowsOf(d))
+						end if
+					end if
+				end repeat
+			end try
+		end tell
+		delay 1
+	end repeat
+	return ""
+end findDraft
+
+on seenDraft(subjectText, beforeIDs)
+	tell application "Mail"
+		try
+			set ds to (every message of drafts mailbox whose subject is subjectText)
+			repeat with d in ds
+				if beforeIDs does not contain (id of d) then
+					return ((id of d) as text) & (character id 31) & (my rowsOf(d))
+				end if
+			end repeat
+		end try
+	end tell
+	return ""
+end seenDraft
+`
+
+// draftSaveLoop saves the outgoing message ref, looks for the saved draft, and
+// saves again if its files are not all there yet, at most draftMaxSaves times
+// in all. The second save replaces the draft (a new id, the old one is gone):
+// there is never a second copy. It leaves statusText (found: all files seen,
+// partial: a draft with fewer files, none: no draft seen) and found
+// ("id US rows").
+func draftSaveLoop(ref string, wantCount int) string {
+	return fmt.Sprintf(strings.TrimSpace(`
+set found to ""
+set saveCount to 0
+repeat while saveCount < %d
+	set saveCount to saveCount + 1
+	tell application "Mail" to save %s
+	set found to my findDraft(subjectText, beforeIDs, %d, %d)
+	if found is not "" then exit repeat
+end repeat
+set statusText to "found"
+if found is "" then
+	set statusText to "partial"
+	set found to my seenDraft(subjectText, beforeIDs)
+end if
+if found is "" then
+	set statusText to "none"
+	set found to fieldSep
+end if
+`), draftMaxSaves, ref, wantCount, draftPerSaveWait)
 }
 
 // buildReplyTargetScript reads who a message came from and its Reply-To,
@@ -580,15 +856,12 @@ end tell
 // of the original, saves it unsent in Drafts, and returns where it is addressed.
 // It never replies to all.
 func buildReplyDraftScript(messageID, account, mailbox, body string) string {
-	return asPrelude() + fmt.Sprintf(strings.TrimSpace(`
-set messageIDText to %s
-set messageIDNum to (messageIDText as integer)
-set accountName to %s
-set mailboxName to %s
-set replyText to %s
+	return buildReplyDraftScriptWith(messageID, account, mailbox, body, nil)
+}
 
-tell application "Mail"
-`+findMessageBlock+`	set origContent to ""
+// replyBuildBlock reads the original and makes Mail's own reply to it, with
+// the new text above the quoted copy. It leaves replyMsg.
+const replyBuildBlock = `	set origContent to ""
 	try
 		set origContent to (content of msg as text)
 	end try
@@ -606,7 +879,54 @@ tell application "Mail"
 	end repeat
 	set replyMsg to reply msg opening window false reply to all false
 	set content of replyMsg to replyText & linefeed & linefeed & origDate & ", " & origSender & ":" & linefeed & quotedText
-	save replyMsg
+`
+
+// buildReplyDraftScriptWith is buildReplyDraftScript with files on the reply.
+// With no plan the script is the one this fork has always made. With a plan it
+// also looks the saved draft up in Drafts and gives back the files Mail holds,
+// after the recipients, as "recipients US status US id US rows".
+func buildReplyDraftScriptWith(messageID, account, mailbox, body string, plan *attachPlan) string {
+	if plan != nil {
+		return asPrelude() + asCleanHandler + asDraftHandlers + fmt.Sprintf(strings.TrimSpace(`
+set messageIDText to %s
+set messageIDNum to (messageIDText as integer)
+set accountName to %s
+set mailboxName to %s
+set replyText to %s
+set beforeIDs to my draftIDs("")
+
+tell application "Mail"
+`+findMessageBlock+replyBuildBlock+`	tell replyMsg
+%s
+	end tell
+	delay %d
+	set subjectText to (subject of replyMsg)
+	set toList to address of every to recipient of replyMsg
+	set ccList to address of every cc recipient of replyMsg
+end tell
+%s
+set outText to ""
+repeat with a in toList
+	if outText is not "" then set outText to outText & listSep
+	set outText to outText & (a as text)
+end repeat
+repeat with a in ccList
+	if outText is not "" then set outText to outText & listSep
+	set outText to outText & (a as text)
+end repeat
+return outText & fieldSep & statusText & fieldSep & found
+`), quoteAS(messageID), quoteAS(account), quoteAS(mailbox), quoteASMultiline(body),
+			attachLines(plan), plan.delaySeconds(), draftSaveLoop("replyMsg", len(plan.files)))
+	}
+	return asPrelude() + fmt.Sprintf(strings.TrimSpace(`
+set messageIDText to %s
+set messageIDNum to (messageIDText as integer)
+set accountName to %s
+set mailboxName to %s
+set replyText to %s
+
+tell application "Mail"
+`+findMessageBlock+replyBuildBlock+`	save replyMsg
 	set toList to address of every to recipient of replyMsg
 	set ccList to address of every cc recipient of replyMsg
 end tell
@@ -653,6 +973,25 @@ tell application "Mail"
 	return "moved"
 end tell
 `), quoteAS(messageID), quoteAS(account), quoteAS(mailbox), quoteAS(target))
+}
+
+// buildMarkMessageScript marks one message read or unread in Apple Mail.
+func buildMarkMessageScript(messageID, account, mailbox string, read bool) string {
+	readVal := "false"
+	if read {
+		readVal = "true"
+	}
+	return asPrelude() + fmt.Sprintf(strings.TrimSpace(`
+set messageIDText to %s
+set messageIDNum to (messageIDText as integer)
+set accountName to %s
+set mailboxName to %s
+
+tell application "Mail"
+`+findMessageBlock+`	set read status of msg to %s
+	return "marked"
+end tell
+`), quoteAS(messageID), quoteAS(account), quoteAS(mailbox), readVal)
 }
 
 func buildUnreadCountScript(account string) string {

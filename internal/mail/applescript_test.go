@@ -153,6 +153,8 @@ func TestNoScriptCanSend(t *testing.T) {
 		buildReplyTargetScript("1", "A", "INBOX"),
 		buildOwnAddressesScript(),
 		buildMoveMessageScript("1", "A", "INBOX", "Archive"),
+		buildAttachmentScript("1", "A", "INBOX", 1),
+		buildGetMessageScript("1", "A", "INBOX", true),
 	}
 	sendCmd := regexp.MustCompile(`(?m)(^|\s)send(\s|$)`)
 	for _, s := range scripts {

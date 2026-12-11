@@ -34,6 +34,30 @@ type ScriptRunner interface {
 	Run(ctx context.Context, script string) (string, error)
 }
 
+// NoScriptsEnv, set, makes a run that never drives the Mail app. It is for
+// background jobs: nothing there can answer a permission question, and macOS
+// asks one the first time a program scripts Mail. Search, thread and read then
+// go through XCOM Broker alone; what needs Mail fails with ErrNoScripts. Any
+// value that is not empty after trimming and is not 0 switches scripts off:
+// 1, true, yes and " 1" alike.
+const NoScriptsEnv = "APPLE_MAIL_NO_SCRIPTS"
+
+// NoScriptsOn says whether APPLE_MAIL_NO_SCRIPTS switches scripts off.
+func NoScriptsOn() bool { return noScriptsValue(os.Getenv(NoScriptsEnv)) }
+
+func noScriptsValue(v string) bool {
+	v = strings.TrimSpace(v)
+	return v != "" && v != "0"
+}
+
+// ErrNoScripts is what such a run gets in place of a script's answer.
+var ErrNoScripts = errors.New("this needs the Mail app, and this run may not drive it (APPLE_MAIL_NO_SCRIPTS is set)")
+
+// NoScriptRunner refuses every script.
+type NoScriptRunner struct{}
+
+func (NoScriptRunner) Run(context.Context, string) (string, error) { return "", ErrNoScripts }
+
 type OsaScriptRunner struct {
 	timeout time.Duration
 }
@@ -56,14 +80,25 @@ func parseTimeout() time.Duration {
 	return defaultTimeout
 }
 
-func (r *OsaScriptRunner) Run(ctx context.Context, script string) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+// timeoutFor is the limit for one script: the runner's own, or more when the
+// script waits for Mail to save a draft with files and asks for more time (see
+// withMinScriptTimeout). A longer limit the user set stays.
+func (r *OsaScriptRunner) timeoutFor(ctx context.Context) time.Duration {
 	timeout := defaultTimeout
 	if r != nil && r.timeout > 0 {
 		timeout = r.timeout
 	}
+	if min := minScriptTimeout(ctx); min > timeout {
+		timeout = min
+	}
+	return timeout
+}
+
+func (r *OsaScriptRunner) Run(ctx context.Context, script string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := r.timeoutFor(ctx)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 

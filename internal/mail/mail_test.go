@@ -117,7 +117,7 @@ func TestSearchMessagesDateRangeValidation(t *testing.T) {
 
 func TestGetMessageValidationAndParse(t *testing.T) {
 	c := newTestClient(func(ctx context.Context, script string) (string, error) {
-		fields := []string{"7", "Subj", "Sender", "alice@example.com" + ListSep + "bob@example.com", "carol@example.com", "1700000000", "Body", "INBOX", "true", "false"}
+		fields := []string{"7", "Subj", "Sender", "alice@example.com" + ListSep + "bob@example.com", "carol@example.com", "1700000000", "Body", "INBOX", "true", "false", "", ""}
 		return strings.Join(fields, FieldSep), nil
 	})
 	msg, err := c.GetMessage(context.Background(), "7", true)
