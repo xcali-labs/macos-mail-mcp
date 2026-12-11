@@ -6,12 +6,12 @@
 [![Release](https://img.shields.io/github/v/release/xcali-labs/macos-mail-mcp)](https://github.com/xcali-labs/macos-mail-mcp/releases)
 [![License](https://img.shields.io/github/license/xcali-labs/macos-mail-mcp?cacheSeconds=300)](https://github.com/xcali-labs/macos-mail-mcp/blob/main/LICENSE)
 
-**Version 0.13.2.** What changed since 0.3.1 is in [CHANGELOG.md](CHANGELOG.md).
+**Version 0.13.3.** What changed since 0.3.1 is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Why reading and drafting live in one repository and one binary
 
 1. **Draft safety depends on read-engine context.**
-   - `create_draft` queries the read-only Envelope Index to verify that every `to` and `cc` address is someone the user has already sent mail to (preventing prompt-injected exfiltration to unknown addresses).
+   - `create_draft` queries the read-only Envelope Index to verify that every `to` and `cc` address is someone the user has already sent mail to, meaning a recipient of mail From one of their own addresses (preventing prompt-injected exfiltration to unknown addresses).
    - `reply_draft` reads the original message's `From` and `Reply-To` headers, creates a threaded quote in `Drafts`, and warns if the reply address differs from the sender or belongs to another organisation.
    - Voice and language onboarding (`sample_sent_mail`, `get_profile`, `save_profile`, `remember`, `forget`) samples the user's sent mail through the read engine to learn how they write drafts.
 2. **One atomic binary, flexible MCP host permissions.**
@@ -137,18 +137,18 @@ Generated via `go run ./cmd/apple-mail-mcp tools-docs`:
 | Read (`--read-only`) | `read_attachment` | `message_id`, `number`, `start` | Read the text of one attachment (PDF, Word, RTF, ODT, HTML, text, CSV, calendar, contact, attached email), 20,000 characters at a time. |
 | Read (`--read-only`) | `get_unread_count` | `account` (optional) | Get total and per-mailbox unread counts. |
 | Read (`--read-only`) | `get_profile` | none | Read the writing profile, contact profiles and taught preferences. |
-| Read (`--read-only`) | `contact_profile` | `contact` (string, required) | Inspect how the user writes to one person (language, greeting, formality, sign-off, addresses) from saved notes and Sent/Inbox history. |
+| Read (`--read-only`) | `contact_profile` | `contact` (string, required) | Inspect how the user writes to one person (language, greeting, formality, sign-off, addresses) from saved notes and Sent/Inbox history. `addresses` holds only addresses the user has written to; others go in `not_written_to`, and a stranger's email is marked `from_stranger`. |
 | Read (`--read-only`) | `sample_sent_mail` | `page` | Read a sample of the user's own words from sent mail. |
 | Read (`--read-only`) | `assistant_status` | none | Say why the assistant or email is not working, in plain words, with the one thing to do. |
 | Write (`--write-only`) | `create_draft` | `to`, `subject`, `body`, `cc`, `account`, `attachments`, `copy_attachments_from_message_id` | Save a new email unsent in Drafts, to any valid address (the user checks it in Mail before sending), with files from Downloads or copied from another email if asked. An address the user has never written to is saved too, with a warning in the result that names it. |
-| Write (`--write-only`) | `reply_draft` | `message_id`, `body`, `attachments`, `copy_attachments_from_message_id` | Save a quoted in-thread reply unsent in Drafts, with files if asked; returns its recipients. |
+| Write (`--write-only`) | `reply_draft` | `message_id`, `body`, `attachments`, `copy_attachments_from_message_id` | Save a quoted in-thread reply unsent in Drafts, with files if asked; returns its recipients. With files, a sender the user has never written to is named in a warning. |
 | Write (`--write-only`) | `forward_draft` | `message_id`, `to`, `cc`, `body`, `account`, `include_attachments`, `attachments` | Save a forwarded email unsent in Drafts with the original message and its attachments. An address the user has never written to is saved too, with a warning in the result that names it. |
 | Write (`--write-only`) | `move_message` | `message_id`, `target_mailbox` | Move one message to another mailbox (trash and junk refused). |
-| Write (`--write-only`) | `mark_message` | `message_id`, `read` | Mark one email read or unread. |
-| Write (`--write-only`) | `copy_to_clipboard` | `text` | Copy drafted text to the macOS clipboard. |
+| Write (`--write-only`) | `mark_message` | `message_id`, `read` | Mark one email read or unread. A security notice is never marked read. |
+| Write (`--write-only`) | `copy_to_clipboard` | `text` | Copy drafted text to the macOS clipboard; the result holds the copied text. |
 | Write (`--write-only`) | `save_attachment` | `message_id`, `number` | Save one attachment in Downloads, never replacing a file, marked as downloaded so macOS checks it before it runs. |
 | Write (`--write-only`) | `save_profile` | `profile` | Save the writing profile. |
-| Write (`--write-only`) | `save_contact_profile` | `contact`, `profile` | Save a language and tone profile for one contact. |
+| Write (`--write-only`) | `save_contact_profile` | `contact`, `profile` | Save a language and tone profile for one contact. An address in it must be one the user has written to. |
 | Write (`--write-only`) | `remember` | `preference` | Save one taught preference. |
 | Write (`--write-only`) | `forget` | `number` | Delete one taught preference. |
 

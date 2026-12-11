@@ -359,7 +359,7 @@ func TestSaveAttachment(t *testing.T) {
 	payload := attachmentPayload(1, "../../Library/evil‮fdp.command", "application/pdf", "true", 0,
 		rawMessage(fixturePart{header: "Content-Type: application/pdf; name=\"x.pdf\"", body: pdfBytes, enc: "base64"}))
 	c, _ := attachmentClient(t, payload, nil)
-	c.UseSaveDir(dir)
+	c.useSaveDir(dir)
 	c.UseAuditFile(audit)
 	var quarantined []string
 	c.quarantine = func(ctx context.Context, path string) error {
@@ -414,7 +414,7 @@ func TestSaveAttachmentNeverFollowsAPlantedSymlink(t *testing.T) {
 	payload := attachmentPayload(1, "report.pdf", "application/pdf", "true", 0,
 		rawMessage(fixturePart{header: "Content-Type: application/pdf; name=\"report.pdf\"", body: pdfBytes, enc: "base64"}))
 	c, _ := attachmentClient(t, payload, nil)
-	c.UseSaveDir(dir)
+	c.useSaveDir(dir)
 	c.quarantine = func(context.Context, string) error { return nil }
 	saved, err := c.SaveAttachment(context.Background(), "mref:Work:INBOX:7", 1)
 	if err != nil {
@@ -433,7 +433,7 @@ func TestSaveAttachmentRemovesTheFileWhenQuarantineFails(t *testing.T) {
 	payload := attachmentPayload(1, "a.pdf", "application/pdf", "true", 0,
 		rawMessage(fixturePart{header: "Content-Type: application/pdf; name=\"a.pdf\"", body: pdfBytes, enc: "base64"}))
 	c, _ := attachmentClient(t, payload, nil)
-	c.UseSaveDir(dir)
+	c.useSaveDir(dir)
 	c.quarantine = func(context.Context, string) error { return errors.New("xattr failed") }
 	if _, err := c.SaveAttachment(context.Background(), "mref:Work:INBOX:7", 1); err == nil {
 		t.Fatal("expected an error")

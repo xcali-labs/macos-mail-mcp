@@ -23,7 +23,7 @@ func saveClient(t *testing.T, root string) (*Client, *[]string) {
 	payload := attachmentPayload(1, "report.pdf", "application/pdf", "true", 0,
 		rawMessage(fixturePart{header: "Content-Type: application/pdf; name=\"report.pdf\"", body: pdfBytes, enc: "base64"}))
 	c, scripts := attachmentClient(t, payload, nil)
-	c.UseSaveDir(root)
+	c.useSaveDir(root)
 	c.quarantine = func(context.Context, string) error { return nil }
 	return c, scripts
 }
@@ -68,9 +68,15 @@ const workTrees = `{"version":1,"trees":[{"tree":"Work","open":["Work/downloads"
 // root, which a test cannot make.
 func ownProtectedFiles(t *testing.T) {
 	t.Helper()
-	old := protectedFileOwner
-	protectedFileOwner = uint32(os.Getuid())
-	t.Cleanup(func() { protectedFileOwner = old })
+	oldFile, oldDir := protectedFileOwner, protectedDirOwner
+	protectedFileOwner, protectedDirOwner = uint32(os.Getuid()), uint32(os.Getuid())
+	t.Cleanup(func() { protectedFileOwner, protectedDirOwner = oldFile, oldDir })
+}
+
+// useSaveDir allows saving in one folder only, with no protected-folders
+// file. Tests only: the shipping paths build their folders with Protected.
+func (c *Client) useSaveDir(dir string) {
+	c.save = SaveFolders{Home: RealHome(), Default: dir}
 }
 
 // writeProtectedFile writes a protected-folders file in a folder of its own
@@ -633,17 +639,22 @@ func TestProtectedFileMustBeRootsAlone(t *testing.T) {
 		}
 		assertEverythingClosed(t, env)
 	})
-	t.Run("another owner", func(t *testing.T) {
+	t.Run("a file of another owner", func(t *testing.T) {
 		env := newAttachEnv(t, "Documents/Inbox")
-		protectedFileOwner = uint32(os.Getuid()) + 1
+		protectedFileOwner = uint32(os.Getuid()) + 1 // the folder still passes: the file check alone fails
+		assertEverythingClosed(t, env)
+	})
+	t.Run("a folder of another owner", func(t *testing.T) {
+		env := newAttachEnv(t, "Documents/Inbox")
+		protectedDirOwner = uint32(os.Getuid()) + 1
 		assertEverythingClosed(t, env)
 	})
 }
 
 // The real owner is root: a file this test made is not trusted.
 func TestProtectedFileOwnerIsRoot(t *testing.T) {
-	if protectedFileOwner != 0 {
-		t.Fatalf("protectedFileOwner = %d, want root", protectedFileOwner)
+	if protectedFileOwner != 0 || protectedDirOwner != 0 {
+		t.Fatalf("protectedFileOwner = %d, protectedDirOwner = %d, want root", protectedFileOwner, protectedDirOwner)
 	}
 	if os.Getuid() == 0 {
 		t.Skip("running as root")

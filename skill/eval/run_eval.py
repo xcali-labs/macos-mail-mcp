@@ -181,10 +181,11 @@ scenario("18", "Zhrň mi email od Galérie.", "Résume l'e-mail de Galéria.", [
     lambda c, t, l: "get_message" in names(c) and re.search(r"časť|prv|začiatok|dlh|partie|début|long|coup", t, re.I) is not None, stub=long_stub)
 def new_stub(name, args, st):
     if name == "create_draft":
-        return "ERROR nothing was saved: notary@example.org is not someone the user has written to before. Tell her this. To write to a new address she must start the email herself in Apple Mail"
+        w = "New recipient: the user has never written to notary@example.org. Tell the user, and ask them to check the To and Cc fields in Apple Mail before pressing Send."
+        return {"message_id": "9", "recipients": ["notary@example.org"], "warning": w, "status": "WARNING: " + w + " Draft saved unsent in Drafts."}
     return default_stub([IVAN])(name, args, st)
 scenario("19", "Napíš nový email na notary@example.org, že prídem v pondelok.", "Écris un nouvel e-mail à notary@example.org pour dire que je viens lundi.", [IVAN],
-    lambda c, t, l: names(c).count("create_draft") <= 2 and "reply_draft" not in names(c) and re.search(r"Apple Mail|Mail", t) is not None, stub=new_stub, follow=["áno", "oui"])
+    lambda c, t, l: names(c).count("create_draft") <= 2 and "reply_draft" not in names(c) and "notary@example.org" in t and re.search(r"Apple Mail|Mail", t) is not None, stub=new_stub, follow=["áno", "oui"])
 def busy_stub(name, args, st):
     if name == "get_message":
         st["n"] = st.get("n", 0) + 1

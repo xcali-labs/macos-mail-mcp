@@ -206,11 +206,11 @@ printf 'Line one\n\nLine two\n' | apple-mail draft --reply-to 112424 --body-file
   original quoted below. It never replies to all. Read the `To:` line it
   prints, and pass on any `Warning:` (for example when the email asks for
   replies to go elsewhere).
-- A new draft goes only to people the user has already written to (found in
-  Sent folders), the user's own addresses, or addresses the user listed in
+- A new draft goes only to people the user has already written to (recipients of
+  mail they sent, From one of their own addresses), the user's own addresses, or addresses the user listed in
   `~/Library/Application Support/apple-mail-mcp/allowed-recipients.txt`. A
   new address is refused and nothing is saved: the user starts that email
-  in Apple Mail themselves. Finding the people in Sent folders needs the
+  in Apple Mail themselves. Finding the people written to needs the
   fast index; without it only the user's own addresses and that list pass.
 - The body is plain text. Markdown, em dashes and double dashes are cleaned
   out. There is no Bcc.

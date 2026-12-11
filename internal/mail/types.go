@@ -54,6 +54,13 @@ type Message struct {
 	// FromBroker is set when the email was read from its stored source through
 	// XCOM Broker. It is never sent as JSON.
 	FromBroker bool `json:"-"`
+	// FromAddress is the From address as the source parser read it, in lower
+	// case: set only when the whole raw From header parsed as an address list
+	// of exactly one mailbox. The scripting path, a From the parser cannot
+	// read, two or more mailboxes and an empty header leave it empty. It, never
+	// Sender, decides whether the user sent the email (sentByOwn). It is never
+	// sent as JSON.
+	FromAddress string `json:"-"`
 	// MessageIDHeader is the RFC Message-ID, without angle brackets. It makes
 	// a message:// link that opens the email in Apple Mail.
 	MessageIDHeader string `json:"message_id_header,omitempty"`
@@ -153,6 +160,10 @@ type ReplyInput struct {
 	Body                         string
 	Attachments                  []string
 	CopyAttachmentsFromMessageID string
+	// AllowNewRecipients: a reply with files to a sender the user has never
+	// written to is saved with a warning (true, the MCP tool) or refused
+	// (false, the CLI), as for create_draft and forward_draft.
+	AllowNewRecipients bool
 }
 
 type ForwardInput struct {

@@ -19,7 +19,7 @@ type MailClient interface {
 	ForwardDraft(ctx context.Context, input mail.ForwardInput) (mail.DraftResult, error)
 	MoveMessage(ctx context.Context, messageID, targetMailbox string) error
 	MarkMessage(ctx context.Context, messageID string, read bool) error
-	CopyToClipboard(ctx context.Context, text string) error
+	CopyToClipboard(ctx context.Context, text string) (string, error)
 	GetUnreadCount(ctx context.Context, account string) (mail.UnreadCounts, error)
 	GetProfile() (mail.Profile, error)
 	SaveVoice(ctx context.Context, voice string) error
@@ -73,7 +73,7 @@ func ToolDocs(readOnly, writeOnly bool) []ToolDoc {
 			ToolDoc{Name: "read_attachment", Params: "message_id, number, start", Description: "Read the text of one attachment (PDF, Word, RTF, ODT, HTML, text, CSV, calendar, contact, attached email), 20,000 characters at a time."},
 			ToolDoc{Name: "get_unread_count", Params: "account (optional)", Description: "Get total and per-mailbox unread counts."},
 			ToolDoc{Name: "get_profile", Params: "none", Description: "Read the writing profile, contact profiles and taught preferences."},
-			ToolDoc{Name: "contact_profile", Params: "contact (string, required)", Description: "Inspect how the user writes to one person (language, greeting, formality, sign-off, addresses) from saved notes and Sent/Inbox history."},
+			ToolDoc{Name: "contact_profile", Params: "contact (string, required)", Description: "Inspect how the user writes to one person (language, greeting, formality, sign-off, addresses) from saved notes and Sent/Inbox history. `addresses` holds only addresses the user has written to; others go in `not_written_to`, and a stranger's email is marked `from_stranger`."},
 			ToolDoc{Name: "sample_sent_mail", Params: "page", Description: "Read a sample of the user's own words from sent mail."},
 			ToolDoc{Name: "assistant_status", Params: "none", Description: "Say why the assistant or email is not working, in plain words, with the one thing to do."},
 		)
@@ -81,14 +81,14 @@ func ToolDocs(readOnly, writeOnly bool) []ToolDoc {
 	if !readOnly {
 		docs = append(docs,
 			ToolDoc{Name: "create_draft", Params: "to, subject, body, cc, account, attachments, copy_attachments_from_message_id", Description: "Save a new email unsent in Drafts, to any valid address (the user checks it in Mail before sending), with files from Downloads or copied from another email if asked."},
-			ToolDoc{Name: "reply_draft", Params: "message_id, body, attachments, copy_attachments_from_message_id", Description: "Save a quoted in-thread reply unsent in Drafts, with files if asked; returns its recipients."},
+			ToolDoc{Name: "reply_draft", Params: "message_id, body, attachments, copy_attachments_from_message_id", Description: "Save a quoted in-thread reply unsent in Drafts, with files if asked; returns its recipients. With files, a sender the user has never written to is named in a warning."},
 			ToolDoc{Name: "forward_draft", Params: "message_id, to, cc, body, account, include_attachments, attachments", Description: "Save a forwarded email unsent in Drafts with the original message and its attachments."},
 			ToolDoc{Name: "move_message", Params: "message_id, target_mailbox", Description: "Move one message to another mailbox (trash and junk refused)."},
-			ToolDoc{Name: "mark_message", Params: "message_id, read", Description: "Mark one email read or unread."},
-			ToolDoc{Name: "copy_to_clipboard", Params: "text", Description: "Copy drafted text to the macOS clipboard."},
+			ToolDoc{Name: "mark_message", Params: "message_id, read", Description: "Mark one email read or unread. A security notice is never marked read."},
+			ToolDoc{Name: "copy_to_clipboard", Params: "text", Description: "Copy drafted text to the macOS clipboard; the result holds the copied text."},
 			ToolDoc{Name: "save_attachment", Params: "message_id, number", Description: "Save one attachment in Downloads, never replacing a file, marked as downloaded so macOS checks it before it runs."},
 			ToolDoc{Name: "save_profile", Params: "profile", Description: "Save the writing profile."},
-			ToolDoc{Name: "save_contact_profile", Params: "contact, profile", Description: "Save a language and tone profile for one contact."},
+			ToolDoc{Name: "save_contact_profile", Params: "contact, profile", Description: "Save a language and tone profile for one contact. An address in it must be one the user has written to."},
 			ToolDoc{Name: "remember", Params: "preference", Description: "Save one taught preference."},
 			ToolDoc{Name: "forget", Params: "number", Description: "Delete one taught preference."},
 		)

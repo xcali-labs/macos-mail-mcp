@@ -107,10 +107,14 @@ var builtinProtected = []protectedTree{
 	{"Library", []string{"Library/Mobile Documents/com~apple~CloudDocs"}},
 }
 
-// protectedFileOwner is the user id the protected-folders file must belong
-// to: root. Tests in this package set their own, since they cannot make a
-// file owned by root.
-var protectedFileOwner uint32 = 0
+// protectedFileOwner and protectedDirOwner are the user ids the
+// protected-folders file and its folder must belong to: root. Tests in this
+// package set their own, since they cannot make a file owned by root; two
+// variables let each check be tested alone.
+var (
+	protectedFileOwner uint32 = 0
+	protectedDirOwner  uint32 = 0
+)
 
 // RealHome is the user's home folder as the system's user database has it.
 // $HOME is only the fallback: a caller who sets HOME must not be able to move
@@ -137,11 +141,6 @@ func databaseHome() (string, bool) {
 // saving is refused.
 func (c *Client) UseSaveFolders(s SaveFolders) {
 	c.save = s
-}
-
-// UseSaveDir allows saving in one folder only (normally Downloads).
-func (c *Client) UseSaveDir(dir string) {
-	c.save = SaveFolders{Home: RealHome(), Default: dir}
 }
 
 // Report lists every save folder and whether it can be used right now.
@@ -383,7 +382,7 @@ func readProtectedFile(path string) ([]protectedTree, error) {
 	}
 	damaged := errors.New("the list of protected folders (" + path + ") is damaged")
 	if dir, err := os.Lstat(filepath.Dir(path)); err == nil {
-		if !dir.IsDir() || !ownedByRootOnly(dir) {
+		if !dir.IsDir() || !ownedByRootOnly(dir, protectedDirOwner) {
 			return nil, errors.New("the folder of the list of protected folders (" + filepath.Dir(path) + ") is not owned by root alone")
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -404,7 +403,7 @@ func readProtectedFile(path string) ([]protectedTree, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, damaged
 	}
-	if !ownedByRootOnly(info) {
+	if !ownedByRootOnly(info, protectedFileOwner) {
 		return nil, errors.New("the list of protected folders (" + path + ") is not owned by root alone")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxProtectedBytes+1))
@@ -441,18 +440,19 @@ func readProtectedFile(path string) ([]protectedTree, error) {
 	return trees, nil
 }
 
-// ownedByRootOnly reports whether a file belongs to protectedFileOwner and
-// no group or other user can write it.
-func ownedByRootOnly(info fs.FileInfo) bool {
+// ownedByRootOnly reports whether a file belongs to owner (root, outside
+// tests) and no group or other user can write it.
+func ownedByRootOnly(info fs.FileInfo, owner uint32) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return false
 	}
-	return st.Uid == protectedFileOwner && info.Mode().Perm()&0o022 == 0
+	return st.Uid == owner && info.Mode().Perm()&0o022 == 0
 }
 
 // plainRelative is a path below the home folder: not empty, not absolute,
-// already clean, with no "." or ".." part and no hidden part.
+// already clean, with no "." or ".." part. A hidden part is allowed here:
+// hidden folders are closed anyway.
 func plainRelative(p string) bool {
 	if p == "" || filepath.IsAbs(p) || filepath.Clean(p) != p || len(p) > 1024 {
 		return false

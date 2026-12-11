@@ -21,6 +21,7 @@ type fakeMailClient struct {
 	message       mail.Message
 	unread        mail.UnreadCounts
 	draftID       string
+	replyWarning  string
 	draftFiles    []mail.DraftFile
 	draftWarning  string
 	lastForward   mail.ForwardInput
@@ -67,7 +68,7 @@ func (f *fakeMailClient) GetMessage(ctx context.Context, messageID string, inclu
 }
 func (f *fakeMailClient) ReplyDraft(ctx context.Context, input mail.ReplyInput) (mail.ReplyResult, error) {
 	f.lastReply = input
-	return mail.ReplyResult{Recipients: []string{"ivan@example.com"}, Sender: "ivan@example.com"}, f.err
+	return mail.ReplyResult{Recipients: []string{"ivan@example.com"}, Sender: "ivan@example.com", Warning: f.replyWarning}, f.err
 }
 func (f *fakeMailClient) GetProfile() (mail.Profile, error)                 { return mail.Profile{}, f.err }
 func (f *fakeMailClient) SaveVoice(ctx context.Context, voice string) error { return f.err }
@@ -85,8 +86,8 @@ func (f *fakeMailClient) MoveMessage(ctx context.Context, messageID, targetMailb
 func (f *fakeMailClient) MarkMessage(ctx context.Context, messageID string, read bool) error {
 	return f.err
 }
-func (f *fakeMailClient) CopyToClipboard(ctx context.Context, text string) error {
-	return f.err
+func (f *fakeMailClient) CopyToClipboard(ctx context.Context, text string) (string, error) {
+	return text, f.err
 }
 func (f *fakeMailClient) ContactProfile(ctx context.Context, contact string) (mail.ContactProfileResult, error) {
 	return mail.ContactProfileResult{Contact: contact}, f.err
@@ -219,6 +220,18 @@ func TestReplyDraftHandlerReportsRecipients(t *testing.T) {
 	}
 	if fake.lastReply.Body != "Ďakujem" {
 		t.Fatalf("input not passed through: %+v", fake.lastReply)
+	}
+	if !fake.lastReply.AllowNewRecipients {
+		t.Fatal("the MCP reply saves with a warning: AllowNewRecipients must be set")
+	}
+	if out.Warning != "" || strings.HasPrefix(out.Status, "WARNING") {
+		t.Fatalf("no warning expected: %+v", out)
+	}
+	// A warning leads the status, as for create_draft and forward_draft.
+	fake.replyWarning = "New recipient: the user has never written to evil@attacker.example."
+	_, out, err = h(context.Background(), nil, replyDraftInput{MessageID: "mref:iCloud:INBOX:5", Body: "x", Attachments: []string{"/a.pdf"}})
+	if err != nil || out.Warning != fake.replyWarning || !strings.HasPrefix(out.Status, "WARNING: "+fake.replyWarning+" Draft ") {
+		t.Fatalf("warning: %v %+v", err, out)
 	}
 }
 

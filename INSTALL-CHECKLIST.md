@@ -43,5 +43,5 @@ Verify each setting per target Mac; never copy ports or paths blindly from anoth
 
 ## Current release build
 
-- Tag `v0.13.2` (`make release` produces `dist/apple-mail-mcp-darwin-arm64` and `dist/SHA256SUMS` from a clean checkout).
-- Pushing the tag makes GitHub Actions build every asset into a **draft** release (`-trimpath`, Go toolchain pinned in `go.mod`). Before publishing it, compare the draft's `apple-mail-mcp-darwin-arm64` line in `SHA256SUMS` with the local `make release` hash of the same commit: they must be equal. Then publish the draft.
+- Tag `v0.13.3` (`make release` produces `dist/apple-mail-mcp-darwin-arm64` and `dist/SHA256SUMS` from a clean checkout).
+- Pushing the tag makes GitHub Actions build every asset into a **draft** release (`-trimpath`, Go toolchain pinned in `go.mod`, every action pinned to a commit). Before publishing it, compare the draft's `apple-mail-mcp-darwin-arm64` line in `SHA256SUMS` with the local `make release` hash of the same commit, built in a clean clone that already has the tag (Go stamps the tag into the binary; without it the hash differs): they must be equal. Then publish the draft.

@@ -170,6 +170,29 @@ func addressList(raw string) (addrs, shown []string, err error) {
 	return addrs, shown, nil
 }
 
+// singleFromAddress is the one address of a From header, in lower case, as
+// the address parser reads the raw header: "" unless the whole header parses
+// and gives exactly one mailbox. It works on the header itself, never on the
+// text Sender is rebuilt into (names unquoted, encoded words decoded, cut at a
+// length), so a name cannot hide a second address and a cut cannot drop one.
+// An address cleanText would change (a control character, past the length
+// cap) gives "" too.
+func singleFromAddress(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	p := netmail.AddressParser{WordDecoder: headerDecoder}
+	list, err := p.ParseList(raw)
+	if err != nil || len(list) != 1 {
+		return ""
+	}
+	addr := list[0].Address
+	if addr == "" || cleanText(addr, maxHeaderRunes, false) != addr {
+		return ""
+	}
+	return strings.ToLower(addr)
+}
+
 // sourceDate gives the date the email reached the mailbox as closely as the
 // source tells it. The scripting path uses Mail's "date received", which the
 // source does not carry. The newest Received header (the first one, added by
@@ -349,6 +372,7 @@ func parseSource(data []byte, truncated, partial, includeBody bool) (Message, er
 		return Message{}, err
 	}
 	out.Sender = cleanText(strings.Join(from, ", "), maxHeaderRunes*2, false)
+	out.FromAddress = singleFromAddress(msg.Header.Get("From"))
 	if out.Recipients, _, err = addressList(msg.Header.Get("To")); err != nil {
 		return Message{}, err
 	}

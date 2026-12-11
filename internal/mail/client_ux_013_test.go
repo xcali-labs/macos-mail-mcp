@@ -116,7 +116,11 @@ func (f *fakeCmdRunner) Run(ctx context.Context, stdin []byte, name string, args
 
 func TestMarkMessageAndCopyToClipboard(t *testing.T) {
 	var ranScript string
+	subject := "Lunch on Friday"
 	c := newTestClient(func(ctx context.Context, s string) (string, error) {
+		if strings.Contains(s, "set includeBody to") {
+			return strings.Join([]string{"12", subject, "Bank <alerts@bank.example>", "me@example.com", "", "", "", "INBOX", "false", "false", "", "<b@bank.example>"}, FieldSep), nil
+		}
 		ranScript = s
 		return "marked", nil
 	})
@@ -129,8 +133,16 @@ func TestMarkMessageAndCopyToClipboard(t *testing.T) {
 	if !strings.Contains(ranScript, "set read status of msg to true") {
 		t.Fatalf("unexpected script: %s", ranScript)
 	}
-	if err := c.CopyToClipboard(context.Background(), "Salut Sam"); err != nil {
-		t.Fatalf("CopyToClipboard: %v", err)
+	// A security notice is never marked read by the assistant; unread is fine.
+	subject, ranScript = "New sign-in to your account", ""
+	if err := c.MarkMessage(context.Background(), "mref:iCloud:INBOX:12", true); err == nil || !strings.Contains(err.Error(), "security notice") || ranScript != "" {
+		t.Fatalf("security notice: %v (script %q)", err, ranScript)
+	}
+	if err := c.MarkMessage(context.Background(), "mref:iCloud:INBOX:12", false); err != nil || !strings.Contains(ranScript, "set read status of msg to false") {
+		t.Fatalf("unread: %v", err)
+	}
+	if copied, err := c.CopyToClipboard(context.Background(), "Salut Sam"); err != nil || copied != "Salut Sam" {
+		t.Fatalf("CopyToClipboard: %q %v", copied, err)
 	}
 	if cmd.lastName != "/usr/bin/pbcopy" || cmd.lastStdin != "Salut Sam" {
 		t.Fatalf("unexpected clipboard command: %q %q", cmd.lastName, cmd.lastStdin)

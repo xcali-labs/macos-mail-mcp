@@ -116,9 +116,40 @@ func (c *Client) audit(action string, fields map[string]any) {
 	}
 }
 
+// recipientConfirmLimit caps how many sent emails knownRecipientViaIndex
+// reads to confirm an exact match. Past it the answer is "not known", which
+// errs toward the warning (MCP) or the refusal (CLI), never toward a pass.
+const recipientConfirmLimit = 10
+
 // knownRecipientViaIndex asks the index (including XCOM Broker when direct index
-// access is off) whether the user has sent mail to addr in any Sent or All Mail folder.
-func (c *Client) knownRecipientViaIndex(ctx context.Context, addr string) (bool, error) {
+// access is off) whether the user has sent mail to addr, looking in every Sent
+// and All Mail folder.
+//
+// Only mail the user sent counts: a hit's From header, as the source parser
+// read it (sentByOwn), must be exactly one address, one of own, the user's own addresses from Mail (never the allow file). Gmail's All Mail holds
+// received mail too, so without this one incoming email that names its own
+// address in To would vouch for itself. An own list that could not
+// be read (nil or empty) makes the answer unchecked, never known.
+//
+// The index's recipient search is a "contains" match on the address and the
+// display name, so ria.santos@example.com would hit a sent maria.santos@example.com.
+// A hit is only a candidate: the email is read and one of its To or Cc
+// addresses must equal addr, case folded. An email the user only Bcc'd counts
+// as not known (the warning errs on the safe side).
+func (c *Client) knownRecipientViaIndex(ctx context.Context, addr string, own map[string]bool) (bool, error) {
+	want := strings.ToLower(strings.TrimSpace(addr))
+	if want == "" {
+		return false, nil
+	}
+	if len(own) == 0 {
+		return false, errOwnAddressesUnread
+	}
+	reader, ok := c.index.(interface {
+		Message(ctx context.Context, numericID string, includeBody bool) (Message, error)
+	})
+	if !ok {
+		return false, errors.New("the mail index cannot read an email to confirm a recipient here")
+	}
 	boxes, err := c.IndexMailboxes(ctx)
 	if err != nil {
 		return false, err
@@ -137,16 +168,98 @@ func (c *Client) knownRecipientViaIndex(ctx context.Context, addr string) (bool,
 	if len(sentFolders) == 0 {
 		return false, nil
 	}
+	read := map[string]bool{}
+	var readErr error
 	for _, folder := range sentFolders {
-		res, err := c.SearchMessages(ctx, SearchQuery{To: addr, Mailbox: folder, MailboxExact: true, Limit: 1})
+		res, err := c.SearchMessages(ctx, SearchQuery{To: want, Mailbox: folder, MailboxExact: true, Limit: recipientConfirmLimit})
 		if err != nil {
 			return false, err
 		}
-		if len(res.Messages) > 0 || res.More {
-			return true, nil
+		for _, m := range res.Messages {
+			id := numericPart(m.ID)
+			if read[id] {
+				continue
+			}
+			if len(read) >= recipientConfirmLimit {
+				return false, readErr
+			}
+			read[id] = true
+			msg, err := reader.Message(ctx, id, false)
+			if err != nil {
+				readErr = err
+				continue
+			}
+			if !sentByOwn(msg, own) {
+				continue // not mail the user sent: received mail never vouches
+			}
+			if hasExactAddress(append(append([]string{}, msg.Recipients...), msg.CC...), want) {
+				return true, nil
+			}
 		}
 	}
-	return false, nil
+	// An email that could not be read might have been the exact one: that is
+	// a check not made, not a "no".
+	return false, readErr
+}
+
+// hasExactAddress says whether one of list is the address want (lower case),
+// compared whole and case folded. An entry may be "Name <address>".
+func hasExactAddress(list []string, want string) bool {
+	for _, raw := range list {
+		if bareAddress(raw) == strings.ToLower(want) {
+			return true
+		}
+	}
+	return false
+}
+
+// bareAddress is the address in raw ("Name <address>" or "address"), trimmed
+// and in lower case.
+func bareAddress(raw string) string {
+	a := strings.TrimSpace(raw)
+	if i := strings.LastIndex(a, "<"); i >= 0 {
+		if j := strings.LastIndex(a, ">"); j > i {
+			a = a[i+1 : j]
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(a))
+}
+
+// sentByOwn says whether msg was sent from one of own: its From header, as
+// the source parser read it, is exactly one address and that address is in
+// own (msg.FromAddress, set by parseSource only). Sender is for display and
+// never decides: it is rebuilt text (names unquoted, encoded words decoded,
+// cut at a length), so a crafted name or a cut could hide another address in
+// it. A From the parser cannot read, two mailboxes, an empty header, and an
+// email read through Mail's scripting (no source) do not count. bareAddress
+// stays for the To and Cc compare.
+func sentByOwn(msg Message, own map[string]bool) bool {
+	a := strings.ToLower(strings.TrimSpace(msg.FromAddress))
+	return a != "" && own[a]
+}
+
+// errOwnAddressesUnread makes an index "written to" answer unchecked when
+// Mail did not give the user's own addresses.
+var errOwnAddressesUnread = errors.New("Mail did not give the user's own addresses, so sent mail cannot be told from received mail")
+
+// ownAddresses asks Mail for the user's own addresses, in lower case. A
+// failure other than a switched-off gate gives a nil set and a nil error: the
+// caller treats what depends on it as unchecked. A gate error is returned.
+func (c *Client) ownAddresses(ctx context.Context) (map[string]bool, error) {
+	raw, err := c.runScript(ctx, buildOwnAddressesScript())
+	if err != nil {
+		if IsGateError(err) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	own := map[string]bool{}
+	for _, a := range strings.Split(raw, RecordSep) {
+		if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
+			own[a] = true
+		}
+	}
+	return own, nil
 }
 
 // checkRecipients fails closed: with no checker and no allow file, only the user's
@@ -157,14 +270,15 @@ func (c *Client) checkRecipients(ctx context.Context, addrs []string) error {
 	// Mail did not answer for the own addresses, or the lookup of sent mail
 	// failed, an address not known is refused with that reason instead.
 	checkFailed := false
-	if raw, err := c.runScript(ctx, buildOwnAddressesScript()); err == nil {
-		for _, a := range strings.Split(raw, RecordSep) {
-			allowed[strings.ToLower(strings.TrimSpace(a))] = true
-		}
-	} else if IsGateError(err) {
+	own, err := c.ownAddresses(ctx)
+	if err != nil {
 		return err // the switch is off: say that, not something about recipients
-	} else {
+	}
+	if own == nil {
 		checkFailed = true
+	}
+	for a := range own {
+		allowed[a] = true
 	}
 	for _, addr := range addrs {
 		a := strings.ToLower(strings.TrimSpace(addr))
@@ -180,7 +294,7 @@ func (c *Client) checkRecipients(ctx context.Context, addrs []string) error {
 			}
 			known = ok && err == nil
 		} else if c.HasIndex() {
-			ok, err := c.knownRecipientViaIndex(ctx, a)
+			ok, err := c.knownRecipientViaIndex(ctx, a, own)
 			if err != nil {
 				c.logger.Warn("broker recipient check failed", slog.String("error", err.Error()))
 				checkFailed = true
@@ -227,18 +341,28 @@ func (c *Client) checkDraftRecipients(ctx context.Context, addrs []string, allow
 	if !allowNew {
 		return "", c.checkRecipients(ctx, addrs)
 	}
-	if err := c.allowed(ctx); err != nil {
+	fresh, unchecked, err := c.classifyRecipients(ctx, addrs)
+	if err != nil {
 		return "", err
+	}
+	return newRecipientWarning(fresh, unchecked), nil
+}
+
+// classifyRecipients names, among addrs, those the user has never written to
+// (fresh) and those that could not be checked (unchecked). Own addresses and
+// the allow file pass. The only error is an XCOM switch that is off.
+func (c *Client) classifyRecipients(ctx context.Context, addrs []string) (fresh, unchecked []string, err error) {
+	if err := c.allowed(ctx); err != nil {
+		return nil, nil, err
 	}
 	allowed := c.allowFileAddresses()
-	if raw, err := c.runScript(ctx, buildOwnAddressesScript()); err == nil {
-		for _, a := range strings.Split(raw, RecordSep) {
-			allowed[strings.ToLower(strings.TrimSpace(a))] = true
-		}
-	} else if IsGateError(err) {
-		return "", err
+	own, err := c.ownAddresses(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
-	var fresh, unchecked []string
+	for a := range own {
+		allowed[a] = true
+	}
 	seen := map[string]bool{}
 	for _, addr := range addrs {
 		a := strings.ToLower(strings.TrimSpace(addr))
@@ -254,7 +378,7 @@ func (c *Client) checkDraftRecipients(ctx context.Context, addrs []string, allow
 			}
 			known, failed = ok && err == nil, err != nil
 		} else if c.HasIndex() {
-			ok, err := c.knownRecipientViaIndex(ctx, a)
+			ok, err := c.knownRecipientViaIndex(ctx, a, own)
 			if err != nil && c.logger != nil {
 				c.logger.Warn("broker recipient check failed", slog.String("error", err.Error()))
 			}
@@ -268,7 +392,7 @@ func (c *Client) checkDraftRecipients(ctx context.Context, addrs []string, allow
 			fresh = append(fresh, strings.TrimSpace(addr))
 		}
 	}
-	return newRecipientWarning(fresh, unchecked), nil
+	return fresh, unchecked, nil
 }
 
 // newRecipientWarning is the sentence the draft tools return when an address
@@ -749,15 +873,15 @@ func numericPart(id string) string {
 
 // collectSourceAttachments saves every attachment of sourceMessageID into the
 // default save folder (Downloads) and appends its path to given, deduplicating
-// by path.
-func (c *Client) collectSourceAttachments(ctx context.Context, sourceMessageID string, given []string) ([]string, error) {
+// by path. It also returns the source email (no body), so a caller can name it.
+func (c *Client) collectSourceAttachments(ctx context.Context, sourceMessageID string, given []string) ([]string, Message, error) {
 	src := strings.TrimSpace(sourceMessageID)
 	if src == "" {
-		return given, nil
+		return given, Message{}, nil
 	}
 	msg, err := c.GetMessageUncutViaMail(ctx, src, false)
 	if err != nil {
-		return nil, err
+		return nil, Message{}, err
 	}
 	out := make([]string, 0, len(given)+len(msg.Attachments))
 	seen := map[string]bool{}
@@ -771,14 +895,14 @@ func (c *Client) collectSourceAttachments(ctx context.Context, sourceMessageID s
 		}
 		saved, err := c.SaveAttachment(ctx, src, att.Number)
 		if err != nil {
-			return nil, err
+			return nil, Message{}, err
 		}
 		if !seen[saved.Path] {
 			seen[saved.Path] = true
 			out = append(out, saved.Path)
 		}
 	}
-	return out, nil
+	return out, msg, nil
 }
 
 // CreateDraft saves a new email unsent in Drafts. With files (input.Attachments)
@@ -795,7 +919,7 @@ func (c *Client) CreateDraft(ctx context.Context, input ComposeInput) (DraftResu
 	if err != nil {
 		return DraftResult{}, err
 	}
-	paths, err := c.collectSourceAttachments(ctx, input.CopyAttachmentsFromMessageID, input.Attachments)
+	paths, _, err := c.collectSourceAttachments(ctx, input.CopyAttachmentsFromMessageID, input.Attachments)
 	if err != nil {
 		return DraftResult{}, err
 	}
@@ -895,7 +1019,7 @@ func (c *Client) ForwardDraft(ctx context.Context, input ForwardInput) (DraftRes
 		includeAtt = *input.IncludeAttachments
 	}
 	if includeAtt && len(orig.Attachments) > 0 {
-		paths, err = c.collectSourceAttachments(ctx, input.MessageID, paths)
+		paths, _, err = c.collectSourceAttachments(ctx, input.MessageID, paths)
 		if err != nil {
 			return DraftResult{}, err
 		}
@@ -926,14 +1050,6 @@ func (c *Client) ReplyDraft(ctx context.Context, input ReplyInput) (ReplyResult,
 	if hasControlChars(input.Body) {
 		return ReplyResult{}, errors.New("body contains control characters")
 	}
-	paths, err := c.collectSourceAttachments(ctx, input.CopyAttachmentsFromMessageID, input.Attachments)
-	if err != nil {
-		return ReplyResult{}, err
-	}
-	plan, err := c.prepareAttachments(ctx, paths)
-	if err != nil {
-		return ReplyResult{}, err
-	}
 	raw, err := c.runScript(ctx, buildReplyTargetScript(ref.NumericID, ref.Account, ref.Mailbox))
 	if err != nil {
 		return ReplyResult{}, err
@@ -943,6 +1059,40 @@ func (c *Client) ReplyDraft(ctx context.Context, input ReplyInput) (ReplyResult,
 		return ReplyResult{}, errors.New("unexpected reply target format")
 	}
 	sender, replyTo := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+
+	// A reply with files is checked like forward_draft: a planted
+	// email can ask for a reply carrying another email's files, and the
+	// sender it goes back to is whoever wrote it. The check runs before any
+	// file is copied, so a refusal (CLI) leaves nothing behind.
+	var fileWarnings []string
+	carriesFiles := len(input.Attachments) > 0 || strings.TrimSpace(input.CopyAttachmentsFromMessageID) != ""
+	if carriesFiles {
+		if sender == "" {
+			if !input.AllowNewRecipients {
+				return ReplyResult{}, errors.New("nothing was saved: Mail did not say who sent this email, so it could not be checked whether the user has written to them before. A reply with files needs that check")
+			}
+			fileWarnings = append(fileWarnings, "Mail did not say who sent this email, so it could not be checked whether the user has written to them before: treat the address as new. Tell the user, and ask them to check the To field in Apple Mail before pressing Send.")
+		} else {
+			w, err := c.checkDraftRecipients(ctx, []string{sender}, input.AllowNewRecipients)
+			if err != nil {
+				return ReplyResult{}, err
+			}
+			if w != "" {
+				fileWarnings = append(fileWarnings, w)
+			}
+		}
+	}
+	paths, src, err := c.collectSourceAttachments(ctx, input.CopyAttachmentsFromMessageID, input.Attachments)
+	if err != nil {
+		return ReplyResult{}, err
+	}
+	if strings.TrimSpace(input.CopyAttachmentsFromMessageID) != "" && !sameMessageRef(input.CopyAttachmentsFromMessageID, input.MessageID) {
+		fileWarnings = append(fileWarnings, fmt.Sprintf("The files on this reply come from another email: %q from %s, not from the email being answered. Tell the user which files go to %s and which email they come from.", oneLineText(src.Subject), oneLineText(src.Sender), orUnknown(sender)))
+	}
+	plan, err := c.prepareAttachments(ctx, paths)
+	if err != nil {
+		return ReplyResult{}, err
+	}
 
 	auditFields := map[string]any{"message": ref.NumericID, "mailbox": ref.Mailbox, "sender": sender}
 	runCtx := ctx
@@ -986,9 +1136,44 @@ func (c *Client) ReplyDraft(ctx context.Context, input ReplyInput) (ReplyResult,
 	if res.Warning == "" && replyTo != "" && !sameOrganisation(sender, replyTo) {
 		res.Warning = fmt.Sprintf("The draft goes to the sender, %s, but this email asks for replies to go to %s. Tell the user both addresses. This is common in mailing lists and also in scams. If the second address is right the user can change the To field in Apple Mail before sending.", sender, replyTo)
 	}
+	if len(fileWarnings) > 0 {
+		if res.Warning != "" {
+			fileWarnings = append(fileWarnings, res.Warning)
+		}
+		res.Warning = strings.Join(fileWarnings, " ")
+	}
 	auditFields["to"] = res.Recipients
 	c.audit("reply_draft", auditFields)
 	return res, filesErr
+}
+
+// sameMessageRef says whether two message references name the same email.
+func sameMessageRef(a, b string) bool {
+	ra, errA := decodeMessageRef(a)
+	rb, errB := decodeMessageRef(b)
+	if errA != nil || errB != nil {
+		return strings.TrimSpace(a) == strings.TrimSpace(b)
+	}
+	return ra.NumericID == rb.NumericID && ra.Account == rb.Account && ra.Mailbox == rb.Mailbox
+}
+
+// oneLineText keeps a header on one short line for a warning.
+func oneLineText(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > 120 {
+		s = string(r[:120]) + "…"
+	}
+	if s == "" {
+		return "(none)"
+	}
+	return s
+}
+
+func orUnknown(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "the sender"
+	}
+	return s
 }
 
 // MoveMessage files one message into another mailbox of its own account.
@@ -1024,6 +1209,17 @@ func (c *Client) MarkMessage(ctx context.Context, messageID string, read bool) e
 	if err != nil {
 		return err
 	}
+	if read {
+		// A sign-in, code or bank alert marked read is mail hidden from the
+		// user, so the user does that in Mail themselves.
+		msg, err := c.GetMessageUncutViaMail(ctx, messageID, false)
+		if err != nil {
+			return err
+		}
+		if looksLikeSecurityNotice(msg.Subject, msg.Sender) {
+			return errors.New("nothing was changed: this email looks like a security notice (a sign-in, a code, a password or a bank alert). Tell the user; they mark it read in Apple Mail themselves")
+		}
+	}
 	if _, err = c.runScriptOnce(ctx, buildMarkMessageScript(ref.NumericID, ref.Account, ref.Mailbox, read)); err != nil {
 		if errors.Is(err, ErrMailUnsure) {
 			c.audit("mark_message_unsure", map[string]any{"message": ref.NumericID, "mailbox": ref.Mailbox, "read": read})
@@ -1035,22 +1231,23 @@ func (c *Client) MarkMessage(ctx context.Context, messageID string, read bool) e
 }
 
 // CopyToClipboard writes plain text into the macOS pasteboard via /usr/bin/pbcopy.
-func (c *Client) CopyToClipboard(ctx context.Context, text string) error {
+// It returns the text exactly as copied, so the caller can show it.
+func (c *Client) CopyToClipboard(ctx context.Context, text string) (string, error) {
 	if err := c.allowed(ctx); err != nil {
-		return err
+		return "", err
 	}
 	cleaned := CleanDraftText(text)
 	if strings.TrimSpace(cleaned) == "" {
-		return errors.New("text is required")
+		return "", errors.New("text is required")
 	}
 	if hasControlChars(cleaned) {
-		return errors.New("text contains control characters")
+		return "", errors.New("text contains control characters")
 	}
 	if _, err := c.commands.Run(ctx, []byte(cleaned), "/usr/bin/pbcopy"); err != nil {
-		return fmt.Errorf("could not copy to clipboard: %w", err)
+		return "", fmt.Errorf("could not copy to clipboard: %w", err)
 	}
 	c.audit("copy_to_clipboard", map[string]any{"characters": len([]rune(cleaned))})
-	return nil
+	return cleaned, nil
 }
 
 // protectedMailboxWords are lower-case fragments of trash, junk and
